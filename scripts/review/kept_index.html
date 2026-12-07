@@ -1,0 +1,1567 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Stage 2 留存 Verilog 提纯审计台 — A–E 五大切面 Error Discovery</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-muted: #f1f5f9;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-muted: #64748b;
+    --text-subtle: #94a3b8;
+    --mono: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    /* 类别色彩编码：严格映射 A–E 五大审计切面 */
+    --c-slice-A: #dc2626; --c-slice-A-bg: #fef2f2; --c-slice-A-bd: #fecaca;
+    --c-slice-B: #d97706; --c-slice-B-bg: #fffbeb; --c-slice-B-bd: #fde68a;
+    --c-slice-C: #7c3aed; --c-slice-C-bg: #f5f3ff; --c-slice-C-bd: #ddd6fe;
+    --c-slice-D: #0d9488; --c-slice-D-bg: #f0fdfa; --c-slice-D-bd: #99f6e4;
+    --c-slice-E: #2563eb; --c-slice-E-bg: #eff6ff; --c-slice-E-bd: #bfdbfe;
+    /* Diff 行背景 */
+    --diff-add-bg: #dcfce7;
+    --diff-add-fg: #14532d;
+    --diff-del-bg: #fee2e2;
+    --diff-del-fg: #7f1d1d;
+    --diff-hunk-bg: #eff6ff;
+    --diff-hunk-fg: #1d4ed8;
+    /* 标注与建议高亮 */
+    --ann-bg: #fef08a;
+    --ann-bd: #eab308;
+    --pending-bg: #bae6fd;
+    --sug-bg: rgba(139, 92, 246, 0.14);
+    --sug-bd: #8b5cf6;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; line-height: 1.55;
+  }
+
+  /* 顶部导航栏 */
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+  }
+  .brand {
+    font-weight: 700; font-size: 15px; letter-spacing: -0.01em;
+    display: flex; align-items: center; gap: 8px; margin-right: 6px;
+  }
+  .brand-dot {
+    width: 9px; height: 9px; border-radius: 50%; background: #10b981;
+  }
+  .tabs {
+    display: inline-flex; background: var(--surface-muted);
+    padding: 3px; border-radius: 8px; gap: 2px;
+  }
+  .tab-btn {
+    border: none; background: transparent; color: var(--text-muted);
+    padding: 5px 12px; border-radius: 6px; font-size: 13px; font-weight: 500;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .tab-btn.active {
+    background: var(--surface); color: var(--text);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+  .tab-badge {
+    display: inline-block; margin-left: 5px; padding: 0 6px;
+    border-radius: 999px; font-size: 11px; background: #ede9fe; color: #6d28d9;
+  }
+  .nav-group {
+    display: flex; align-items: center; gap: 6px; margin-left: auto;
+  }
+  .btn {
+    border: 1px solid var(--border-strong); background: var(--surface);
+    color: var(--text); border-radius: 6px; padding: 5px 10px;
+    font-size: 13px; cursor: pointer; font-family: var(--sans);
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-muted); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: #0f172a; color: #fff; border-color: #0f172a;
+  }
+  .btn-primary:hover:not(:disabled) { background: #1e293b; }
+  .sample-select {
+    max-width: 320px; border: 1px solid var(--border-strong); border-radius: 6px;
+    padding: 5px 8px; font-size: 12.5px; background: var(--surface); color: var(--text);
+  }
+  .status-pill {
+    font-size: 12px; color: var(--text-muted); padding: 3px 8px;
+    border-radius: 999px; background: var(--surface-muted);
+  }
+  .status-pill.saved { color: #15803d; background: #f0fdf4; }
+
+  /* 通知 Toast */
+  .toast {
+    position: fixed; top: 58px; right: 20px; z-index: 60;
+    background: #0f172a; color: #fff; padding: 10px 14px;
+    border-radius: 8px; font-size: 13px; box-shadow: 0 10px 25px rgba(15,23,42,0.2);
+    display: none; align-items: center; gap: 10px;
+  }
+  .toast.show { display: flex; }
+
+  /* 主视图容器 */
+  .view { display: none; padding: 20px 24px 64px; max-width: 1280px; margin: 0 auto; }
+  .view.active { display: block; }
+
+  /* 视图 1：双栏内容与右侧边注布局 */
+  .content-layout {
+    display: flex; align-items: flex-start; gap: 24px;
+  }
+  .article-col {
+    flex: 1; max-width: 880px; min-width: 0;
+  }
+  .margin-col {
+    width: 280px; flex-shrink: 0; position: relative; min-height: 400px;
+  }
+
+  /* 顶部记录元数据 Header */
+  .record-header {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;
+  }
+  .header-row1 {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .pair-title {
+    font-family: var(--mono); font-size: 14px; font-weight: 700; color: var(--text);
+  }
+  .badge {
+    display: inline-flex; align-items: center; padding: 2px 8px;
+    border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .badge.slice-A { background: var(--c-slice-A-bg); color: var(--c-slice-A); border-color: var(--c-slice-A-bd); }
+  .badge.slice-B { background: var(--c-slice-B-bg); color: var(--c-slice-B); border-color: var(--c-slice-B-bd); }
+  .badge.slice-C { background: var(--c-slice-C-bg); color: var(--c-slice-C); border-color: var(--c-slice-C-bd); }
+  .badge.slice-D { background: var(--c-slice-D-bg); color: var(--c-slice-D); border-color: var(--c-slice-D-bd); }
+  .badge.slice-E { background: var(--c-slice-E-bg); color: var(--c-slice-E); border-color: var(--c-slice-E-bd); }
+  .badge.neutral { background: var(--surface-muted); color: #334155; border-color: var(--border); font-weight: 500; }
+  .badge.outlier { background: #fff7ed; color: #c2410c; border-color: #fed7aa; font-weight: 600; }
+  .meta-line {
+    display: flex; gap: 14px; flex-wrap: wrap;
+    font-size: 12px; color: var(--text-muted);
+  }
+  .meta-line code {
+    font-family: var(--mono); font-size: 11.5px; background: var(--surface-muted);
+    padding: 1px 5px; border-radius: 4px; color: var(--text);
+  }
+  .risk-strip {
+    margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
+    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+    font-size: 11.5px; color: var(--text-muted);
+  }
+  .risk-chip {
+    font-family: var(--mono); font-size: 11px; padding: 1px 6px;
+    border-radius: 4px; background: #f1f5f9; color: #475569; border: 1px solid var(--border);
+  }
+
+  /* 通用区域容器（Common Region） */
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; margin-bottom: 18px; overflow: hidden;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 14px; background: #f8fafc; border-bottom: 1px solid var(--border);
+    font-size: 12.5px; font-weight: 600; color: #334155;
+  }
+  .card-body { padding: 12px 14px; }
+
+  /* 诊断对比双栏（Stage 2 SFT 输入反馈 vs Stage 1 原始反馈） */
+  .diag-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 0;
+  }
+  .diag-grid.single { grid-template-columns: 1fr; }
+  .diag-pane {
+    padding: 12px 14px; min-width: 0;
+  }
+  .diag-pane + .diag-pane { border-left: 1px solid var(--border); }
+  .diag-pane.muted { background: #fafafa; opacity: 0.85; }
+  .diag-label {
+    font-size: 11.5px; font-weight: 700;
+    letter-spacing: 0.02em; color: var(--text-muted); margin-bottom: 6px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .diag-pre {
+    margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word;
+    background: #fcfcfd; border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 10px; min-height: 48px;
+  }
+  .diag-empty { color: var(--text-subtle); font-style: italic; }
+
+  /* 代码与 Diff 视图 */
+  .diff-toolbar {
+    display: flex; align-items: center; gap: 8px;
+  }
+  .seg-btn {
+    border: 1px solid var(--border-strong); background: var(--surface);
+    color: var(--text-muted); padding: 3px 9px; font-size: 12px;
+    border-radius: 5px; cursor: pointer;
+  }
+  .seg-btn.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .diff-table-wrap {
+    overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.52;
+  }
+  .diff-line {
+    display: flex; min-width: max-content; border-bottom: 1px solid transparent;
+  }
+  .diff-line.add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+  .diff-line.del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+  .diff-line.hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-fg); font-weight: 600; }
+  .diff-line.meta { background: #f8fafc; color: var(--text-muted); }
+  .ln-col {
+    width: 44px; flex-shrink: 0; text-align: right; padding: 0 8px 0 4px;
+    color: var(--text-subtle); user-select: none; border-right: 1px solid var(--border);
+    background: rgba(248, 250, 252, 0.7);
+  }
+  .code-cell {
+    flex: 1; padding: 0 12px; white-space: pre;
+  }
+
+  /* 并排全文对比 */
+  .sbs-grid {
+    display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--border);
+  }
+  .sbs-pane { min-width: 0; overflow-x: auto; }
+  .sbs-pane + .sbs-pane { border-left: 1px solid var(--border); }
+  .sbs-title {
+    padding: 6px 12px; font-size: 12px; font-weight: 600;
+    background: #f8fafc; border-bottom: 1px solid var(--border); color: #334155;
+  }
+
+  /* 折叠参考区 */
+  details.ref-details {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; margin-bottom: 14px;
+  }
+  details.ref-details > summary {
+    padding: 10px 14px; cursor: pointer; font-weight: 600; font-size: 13px;
+    color: #334155; list-style: none; display: flex; align-items: center; gap: 8px;
+  }
+  details.ref-details > summary::before {
+    content: "▸"; display: inline-block; transition: transform 0.15s; color: var(--text-muted);
+  }
+  details.ref-details[open] > summary::before { transform: rotate(90deg); }
+  details.ref-details[open] > summary { border-bottom: 1px solid var(--border); }
+  .md-body { padding: 12px 16px; font-size: 13.5px; line-height: 1.65; }
+  .md-body h2 { font-size: 14.5px; margin: 14px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+  .md-body h3 { font-size: 13.5px; margin: 10px 0 4px; }
+  .md-body table { border-collapse: collapse; margin: 8px 0; font-size: 12px; width: 100%; }
+  .md-body th, .md-body td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
+  .md-body th { background: var(--surface-muted); }
+  .md-body pre { background: #f8fafc; border: 1px solid var(--border); padding: 8px 10px; border-radius: 6px; overflow-x: auto; font-family: var(--mono); font-size: 12px; }
+  .md-body code { font-family: var(--mono); font-size: 12px; background: var(--surface-muted); padding: 1px 4px; border-radius: 3px; }
+  .md-body pre code { background: transparent; padding: 0; }
+
+  /* 行内高亮样式 */
+  .pending-highlight {
+    background: var(--pending-bg); border-radius: 2px; padding: 0 1px;
+  }
+  .ann-highlight {
+    background: var(--ann-bg); border-bottom: 2px solid var(--ann-bd);
+    border-radius: 2px; cursor: pointer; transition: outline 0.12s;
+  }
+  .sug-highlight {
+    background: var(--sug-bg); border-bottom: 2px dashed var(--sug-bd);
+    border-radius: 2px; cursor: pointer;
+  }
+  .ann-highlight.linked, .sug-highlight.linked {
+    outline: 2px solid #0f172a; outline-offset: 1px;
+  }
+
+  /* 选区浮动标注输入气泡 */
+  .popover {
+    position: fixed; z-index: 80; display: none;
+    background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 8px; padding: 10px; width: 320px;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  }
+  .popover.show { display: block; }
+  .popover-quote {
+    font-family: var(--mono); font-size: 11px; color: var(--text-muted);
+    background: var(--surface-muted); padding: 4px 7px; border-radius: 4px;
+    margin-bottom: 7px; max-height: 44px; overflow: hidden; text-overflow: ellipsis;
+  }
+  .popover input[type="text"] {
+    width: 100%; border: 1px solid var(--border-strong); border-radius: 6px;
+    padding: 7px 9px; font-size: 13px; font-family: var(--sans);
+    outline: none;
+  }
+  .popover input[type="text"]:focus { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,0.15); }
+  .popover-hint {
+    margin-top: 6px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; color: var(--text-muted);
+  }
+
+  /* 右侧边注栏 */
+  .margin-header {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px; margin-bottom: 12px;
+  }
+  .margin-header-title {
+    font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .quick-note-input {
+    width: 100%; border: 1px solid var(--border-strong); border-radius: 6px;
+    padding: 6px 8px; font-size: 12.5px; font-family: var(--sans);
+  }
+  .quick-note-input:focus { outline: none; border-color: #2563eb; }
+  .margin-notes-layer { position: relative; min-height: 360px; }
+  .margin-card {
+    position: absolute; left: 0; right: 0;
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 3px solid var(--ann-bd); border-radius: 7px;
+    padding: 8px 10px; font-size: 12.5px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+    transition: box-shadow 0.12s, border-color 0.12s;
+  }
+  .margin-card.suggestion {
+    border-left-color: var(--sug-bd); background: #faf5ff;
+  }
+  .margin-card.linked {
+    box-shadow: 0 0 0 2px #0f172a;
+  }
+  .margin-quote {
+    font-family: var(--mono); font-size: 11px; color: var(--text-muted);
+    background: rgba(15, 23, 42, 0.04); padding: 2px 5px; border-radius: 4px;
+    margin-bottom: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .margin-note-text { color: var(--text); word-break: break-word; }
+  .margin-actions {
+    margin-top: 6px; display: flex; gap: 6px; opacity: 0; transition: opacity 0.12s;
+  }
+  .margin-card:hover .margin-actions,
+  .margin-card.suggestion .margin-actions { opacity: 1; }
+  .mini-btn {
+    border: 1px solid var(--border-strong); background: var(--surface);
+    color: #334155; font-size: 11px; padding: 2px 7px; border-radius: 4px; cursor: pointer;
+  }
+  .mini-btn.accept { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .mini-btn.dismiss { background: #fff; color: #dc2626; border-color: #fecaca; }
+  .sug-tag {
+    display: inline-block; font-size: 10.5px; font-weight: 700;
+    color: #6d28d9; background: #ede9fe; padding: 1px 6px; border-radius: 999px;
+    margin-bottom: 5px;
+  }
+  .empty-margin-hint {
+    font-size: 12px; color: var(--text-subtle); padding: 14px 8px; text-align: center;
+    border: 1px dashed var(--border-strong); border-radius: 8px;
+  }
+
+  /* 视图 2：聚类散点图 */
+  .map-panel {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; position: relative;
+  }
+  .map-legend {
+    display: flex; gap: 14px; flex-wrap: wrap; align-items: center;
+    font-size: 12px; color: var(--text-muted); margin-bottom: 12px;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .slice-filter-bar {
+    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+    margin-bottom: 10px; font-size: 12px;
+  }
+  .filter-pill {
+    border: 1px solid var(--border-strong); background: var(--surface);
+    color: #334155; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; cursor: pointer;
+  }
+  .filter-pill.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .map-svg {
+    width: 100%; height: 540px; background: #fcfcfd;
+    border: 1px solid var(--border); border-radius: 8px; display: block;
+  }
+  .map-tooltip {
+    position: fixed; z-index: 70; pointer-events: none; display: none;
+    background: rgba(15, 23, 42, 0.94); color: #fff; padding: 8px 11px;
+    border-radius: 7px; font-size: 12px; max-width: 320px; line-height: 1.45;
+  }
+
+  /* 视图 3：进度与模式（Treemap + 建议队列） */
+  .progress-section { margin-bottom: 28px; }
+  .section-title {
+    font-size: 15px; font-weight: 700; margin: 0 0 12px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .treemap-grid {
+    display: flex; flex-wrap: wrap; gap: 10px;
+  }
+  .treemap-block {
+    background: var(--surface); border: 1px solid var(--border);
+    border-top: 4px solid #0ea5e9; border-radius: 8px; padding: 12px;
+    min-width: 240px; flex-basis: 280px;
+  }
+  .tm-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 8px; margin-bottom: 4px;
+  }
+  .tm-title { font-weight: 700; font-size: 13.5px; }
+  .tm-count { font-size: 12px; font-weight: 700; color: #0284c7; }
+  .tm-desc { font-size: 12px; color: var(--text-muted); margin-bottom: 8px; }
+  .tm-note {
+    font-size: 12px; background: var(--surface-muted); padding: 5px 8px;
+    border-radius: 5px; margin-bottom: 5px; cursor: pointer;
+  }
+  .tm-note:hover { background: #e2e8f0; }
+
+  .sug-queue-bar {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    background: var(--surface-muted); border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .sug-row {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+  }
+  .sug-row:last-child { border-bottom: none; }
+  .sug-quote-link {
+    font-family: var(--mono); font-size: 12px; color: #1d4ed8;
+    cursor: pointer; text-decoration: underline;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><span class="brand-dot"></span>Verilog 留存集提纯审计台（24,906）</div>
+  <div class="tabs" role="tablist">
+    <button class="tab-btn active" data-view="content">1. 内容与 Diff</button>
+    <button class="tab-btn" data-view="map" id="map-tab-btn">2. 聚类分布图</button>
+    <button class="tab-btn" data-view="progress">3. 模式与建议 <span id="sug-count-badge" class="tab-badge" style="display:none">0</span></button>
+  </div>
+  <div class="nav-group">
+    <button id="prev-btn" class="btn" title="上一条 (←)">← 上一条</button>
+    <select id="sample-select" class="sample-select"></select>
+    <button id="next-btn" class="btn" title="下一条 (→)">下一条 →</button>
+    <span id="progress-pill" class="status-pill">已标注 0 / 0</span>
+    <span id="save-pill" class="status-pill">就绪</span>
+  </div>
+</header>
+
+<div id="toast" class="toast"></div>
+
+<!-- 视图 1：内容与 Diff 复核 -->
+<main id="view-content" class="view active">
+  <div class="content-layout">
+    <div id="article-col" class="article-col"></div>
+    <aside id="margin-col" class="margin-col">
+      <div class="margin-header">
+        <div class="margin-header-title">
+          <span>边注 / 清洗观察</span>
+          <span id="rec-ann-count" style="color:var(--text-muted);font-weight:500;">0 条</span>
+        </div>
+        <input id="quick-note-input" class="quick-note-input" type="text" placeholder="写下整条判断（如：干净可留 / 过度重写应剔除）按 Enter..." />
+        <div style="font-size:11px;color:var(--text-subtle);margin-top:5px;">
+          提示：划选左侧报错、Diff 或代码任意片段即可行内批注
+        </div>
+      </div>
+      <div id="margin-notes-layer" class="margin-notes-layer"></div>
+    </aside>
+  </div>
+</main>
+
+<!-- 视图 2：2D 聚类散点图 -->
+<section id="view-map" class="view">
+  <div class="map-panel">
+    <div class="slice-filter-bar">
+      <strong>按切面筛选显示：</strong>
+      <button class="filter-pill active" data-slice="ALL">全部 (600)</button>
+      <button class="filter-pill" data-slice="A">切面 A · 反馈保真</button>
+      <button class="filter-pill" data-slice="B">切面 B · 编辑边界</button>
+      <button class="filter-pill" data-slice="C">切面 C · 硬件坏味道</button>
+      <button class="filter-pill" data-slice="D">切面 D · 重复与长文</button>
+      <button class="filter-pill" data-slice="E">切面 E · 随机基线</button>
+    </div>
+    <div class="map-legend">
+      <strong>形状编码（错误类型）：</strong>
+      <span class="legend-item">● <code>WA</code></span>
+      <span class="legend-item">■ <code>CE</code></span>
+      <span class="legend-item">◆ <code>TLE</code></span>
+      <span class="legend-item">▲ <code>CONSTRAINT</code></span>
+      <span style="margin-left:8px;"><strong>状态：</strong></span>
+      <span class="legend-item"><span style="display:inline-block;width:11px;height:11px;border-radius:50%;border:2px solid #0f172a;background:#fff;"></span> 当前抽样样本（可点击跳转）</span>
+      <span class="legend-item"><span style="display:inline-block;width:11px;height:11px;border-radius:50%;background:#f97316;"></span> 已标注样本</span>
+    </div>
+    <svg id="map-svg" class="map-svg" viewBox="0 0 960 540"></svg>
+    <div id="cluster-legend" class="map-legend" style="margin-top:12px;margin-bottom:0;"></div>
+  </div>
+  <div id="map-tooltip" class="map-tooltip"></div>
+</section>
+
+<!-- 视图 3：失败模式 Treemap + Agent 建议队列 -->
+<section id="view-progress" class="view">
+  <div class="progress-section">
+    <div class="section-title">
+      <span>已归纳的留存脏模式 / 清洗规则线索（Failure Modes）</span>
+      <span id="pattern-summary" style="font-size:12.5px;font-weight:500;color:var(--text-muted);"></span>
+    </div>
+    <div id="treemap-grid" class="treemap-grid"></div>
+  </div>
+
+  <div class="progress-section">
+    <div class="section-title">
+      <span>待复核的 Agent 全库扫描建议（Suggestions）</span>
+      <span id="sug-summary" style="font-size:12.5px;font-weight:500;color:var(--text-muted);"></span>
+    </div>
+    <div class="card">
+      <div class="sug-queue-bar">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="sug-select-all" type="checkbox" /> 全选
+        </label>
+        <button id="sug-accept-btn" class="btn btn-primary">采纳选中</button>
+        <button id="sug-dismiss-btn" class="btn">忽略选中</button>
+      </div>
+      <div id="sug-list"></div>
+    </div>
+  </div>
+</section>
+
+<!-- 行内选区浮动输入气泡 -->
+<div id="popover" class="popover">
+  <div id="popover-quote" class="popover-quote"></div>
+  <input id="popover-input" type="text" placeholder="记下你发现的问题（如：阻塞赋值坏味道 / 反馈截断丢根因 / 干净）..." />
+  <div class="popover-hint">
+    <span>Enter 保存 · Esc 取消</span>
+    <div>
+      <button id="popover-cancel" class="mini-btn" type="button">取消</button>
+      <button id="popover-save" class="mini-btn accept" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const STORAGE_KEY = "s2_kept_verilog_error_discovery_v1";
+  const CLUSTER_COLORS = [
+    "#0284c7", "#dc2626", "#16a34a", "#d97706",
+    "#7c3aed", "#db2777", "#0d9488", "#4f46e5", "#65a30d", "#ea580c"
+  ];
+
+  // 全局前端状态
+  const state = {
+    samples: [],
+    extraRecords: {},
+    currentId: null,
+    codeMode: "diff",
+    mapSliceFilter: "ALL",
+    annotations: [],
+    patterns: {},
+    suggestions: [],
+    graph: { nodes: [], clusters: [] },
+    summary: {},
+    activeView: "content",
+    pendingSelection: null,
+    knownSampleIds: new Set(),
+    knownSuggestionIds: new Set(),
+  };
+
+  function escHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove("show"), 3600);
+  }
+
+  function uid() {
+    return "ann_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
+  }
+
+  function getCurrentRecord() {
+    if (!state.currentId) return state.samples[0] || null;
+    return state.samples.find(r => r.id === state.currentId) || state.extraRecords[state.currentId] || state.samples[0] || null;
+  }
+
+  async function apiGet(url) {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
+    return res.json();
+  }
+
+  async function apiPost(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`POST ${url} -> ${res.status}`);
+    return res.json();
+  }
+
+  async function persistAnnotations() {
+    const pill = document.getElementById("save-pill");
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.annotations));
+    } catch (_) {}
+    pill.textContent = "保存中...";
+    pill.className = "status-pill";
+    try {
+      await apiPost("/api/annotations", state.annotations);
+      pill.textContent = "已自动保存";
+      pill.className = "status-pill saved";
+    } catch (_) {
+      pill.textContent = "本地已备份(离线)";
+      pill.className = "status-pill";
+    }
+    updateHeaderCounters();
+  }
+
+  async function persistSuggestions() {
+    try {
+      await apiPost("/api/suggestions", state.suggestions);
+    } catch (_) {}
+    updateHeaderCounters();
+  }
+
+  // 安全渲染基础 Markdown（表格、标题、代码块、行内代码与列表）
+  function renderSafeMarkdown(md) {
+    if (!md) return '<p style="color:var(--text-subtle)">（无规范题面）</p>';
+    const lines = String(md).split(/\r?\n/);
+    let html = "";
+    let inCode = false;
+    let codeBuf = [];
+    let tableBuf = [];
+
+    const inlineMd = (t) => escHtml(t)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+    const flushTable = () => {
+      if (!tableBuf.length) return;
+      const rows = tableBuf.map(r => r.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim()));
+      html += "<table><thead><tr>" + rows[0].map(c => `<th>${inlineMd(c)}</th>`).join("") + "</tr></thead><tbody>";
+      for (let i = 2; i < rows.length; i++) {
+        html += "<tr>" + rows[i].map(c => `<td>${inlineMd(c)}</td>`).join("") + "</tr>";
+      }
+      html += "</tbody></table>";
+      tableBuf = [];
+    };
+
+    for (const raw of lines) {
+      if (raw.trim().startsWith("```")) {
+        flushTable();
+        if (inCode) {
+          html += `<pre><code>${escHtml(codeBuf.join("\n"))}</code></pre>`;
+          codeBuf = [];
+          inCode = false;
+        } else {
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) { codeBuf.push(raw); continue; }
+      if (raw.trim().startsWith("|") && raw.includes("|")) {
+        tableBuf.push(raw);
+        continue;
+      }
+      flushTable();
+      if (raw.startsWith("## ")) html += `<h2>${inlineMd(raw.slice(3))}</h2>`;
+      else if (raw.startsWith("### ")) html += `<h3>${inlineMd(raw.slice(4))}</h3>`;
+      else if (/^\s*[-*]\s+/.test(raw)) html += `<div style="margin:2px 0 2px 14px;">• ${inlineMd(raw.replace(/^\s*[-*]\s+/, ""))}</div>`;
+      else if (raw.trim() === "") html += '<div style="height:6px;"></div>';
+      else html += `<p style="margin:4px 0;">${inlineMd(raw)}</p>`;
+    }
+    flushTable();
+    return html;
+  }
+
+  function renderAnnotatedPlainText(text, sectionName, recId) {
+    const str = String(text || "");
+    if (!str) return "";
+    const anns = state.annotations.filter(a => a.record_id === recId && a.section === sectionName && typeof a.start === "number" && a.end > a.start);
+    const sugs = state.suggestions.filter(s => s.record_id === recId && s.section === sectionName && typeof s.start === "number" && s.end > s.start);
+
+    const marks = [];
+    for (const a of anns) marks.push({ start: Math.max(0, a.start), end: Math.min(str.length, a.end), kind: "ann", id: a.id });
+    for (const s of sugs) marks.push({ start: Math.max(0, s.start), end: Math.min(str.length, s.end), kind: "sug", id: s.id });
+    marks.sort((a, b) => a.start - b.start || (a.kind === "ann" ? -1 : 1));
+
+    const clean = [];
+    let cursor = 0;
+    for (const m of marks) {
+      if (m.end <= cursor) continue;
+      const st = Math.max(m.start, cursor);
+      if (st < m.end) {
+        clean.push({ ...m, start: st });
+        cursor = m.end;
+      }
+    }
+
+    let out = "", pos = 0;
+    for (const m of clean) {
+      if (m.start > pos) out += escHtml(str.slice(pos, m.start));
+      const cls = m.kind === "ann" ? "ann-highlight" : "sug-highlight";
+      out += `<span class="${cls}" data-hl-id="${escHtml(m.id)}" data-hl-kind="${m.kind}">${escHtml(str.slice(m.start, m.end))}</span>`;
+      pos = m.end;
+    }
+    if (pos < str.length) out += escHtml(str.slice(pos));
+    return out;
+  }
+
+  function renderAnnotatedLineSlice(lineText, lineStart, lineEnd, sectionName, recId) {
+    const anns = state.annotations.filter(a => a.record_id === recId && a.section === sectionName && a.end > lineStart && a.start < lineEnd);
+    const sugs = state.suggestions.filter(s => s.record_id === recId && s.section === sectionName && s.end > lineStart && s.start < lineEnd);
+    if (!anns.length && !sugs.length) return escHtml(lineText);
+
+    const marks = [];
+    for (const a of anns) marks.push({ start: Math.max(0, a.start - lineStart), end: Math.min(lineText.length, a.end - lineStart), kind: "ann", id: a.id });
+    for (const s of sugs) marks.push({ start: Math.max(0, s.start - lineStart), end: Math.min(lineText.length, s.end - lineStart), kind: "sug", id: s.id });
+    marks.sort((a, b) => a.start - b.start || (a.kind === "ann" ? -1 : 1));
+
+    let out = "", pos = 0;
+    for (const m of marks) {
+      if (m.end <= pos) continue;
+      const st = Math.max(m.start, pos);
+      if (st > pos) out += escHtml(lineText.slice(pos, st));
+      const cls = m.kind === "ann" ? "ann-highlight" : "sug-highlight";
+      out += `<span class="${cls}" data-hl-id="${escHtml(m.id)}" data-hl-kind="${m.kind}">${escHtml(lineText.slice(st, m.end))}</span>`;
+      pos = m.end;
+    }
+    if (pos < lineText.length) out += escHtml(lineText.slice(pos));
+    return out;
+  }
+
+  function renderUnifiedDiff(diffText, recId) {
+    if (!diffText || !diffText.trim()) {
+      return '<div style="padding:14px;color:var(--text-subtle);">（Fail 与 AC 代码内容完全一致或无行级差异）</div>';
+    }
+    const rawLines = diffText.split("\n");
+    let oldLn = 0, newLn = 0, offset = 0;
+    const rows = [];
+    for (const line of rawLines) {
+      const startOff = offset;
+      const endOff = offset + line.length;
+      offset = endOff + 1;
+
+      let cls = "ctx", oStr = "", nStr = "";
+      if (line.startsWith("@@")) {
+        cls = "hunk";
+        const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (m) { oldLn = parseInt(m[1], 10); newLn = parseInt(m[2], 10); }
+      } else if (line.startsWith("---") || line.startsWith("+++")) {
+        cls = "meta";
+      } else if (line.startsWith("+")) {
+        cls = "add"; nStr = String(newLn++);
+      } else if (line.startsWith("-")) {
+        cls = "del"; oStr = String(oldLn++);
+      } else {
+        oStr = String(oldLn++); nStr = String(newLn++);
+      }
+
+      const lineHtml = renderAnnotatedLineSlice(line, startOff, endOff, "unified_diff", recId);
+      rows.push(
+        `<div class="diff-line ${cls}">` +
+        `<span class="ln-col">${oStr}</span>` +
+        `<span class="ln-col">${nStr}</span>` +
+        `<span class="code-cell annotatable-line" data-section="unified_diff" data-line-offset="${startOff}">${lineHtml || " "}</span>` +
+        `</div>`
+      );
+    }
+    return `<div class="diff-table-wrap annotatable-container" data-section="unified_diff">${rows.join("")}</div>`;
+  }
+
+  function renderNumberedCode(codeText, sectionName, recId) {
+    const lines = String(codeText || "").split("\n");
+    let offset = 0;
+    const rows = lines.map((line, i) => {
+      const startOff = offset;
+      const endOff = offset + line.length;
+      offset = endOff + 1;
+      const html = renderAnnotatedLineSlice(line, startOff, endOff, sectionName, recId);
+      return `<div class="diff-line"><span class="ln-col">${i + 1}</span><span class="code-cell annotatable-line" data-section="${sectionName}" data-line-offset="${startOff}">${html || " "}</span></div>`;
+    });
+    return `<div class="diff-table-wrap annotatable-container" data-section="${sectionName}">${rows.join("")}</div>`;
+  }
+
+  // 渲染主内容视图（按 Phase 2 视觉编码原则）
+  function renderContentView() {
+    const rec = getCurrentRecord();
+    const col = document.getElementById("article-col");
+    if (!rec) {
+      col.innerHTML = '<div class="card"><div class="card-body">暂无可复核样本。</div></div>';
+      return;
+    }
+
+    const st = rec.stats || {};
+    const meta = rec.s2_meta || {};
+    const outlierHtml = (rec.outlier_flags || []).map(f => `<span class="badge outlier">⚑ ${escHtml(f)}</span>`).join("");
+
+    // 提炼 Stage 2 改写溯源标签
+    const provTags = [];
+    if (meta.ce_backfilled) provTags.push("CE本地回填");
+    if (meta.ce_truncated) provTags.push("CE已截断");
+    if (meta.replayed_on_new_tc) provTags.push("失联测点新测点重放");
+    else if (meta.feedback_overwritten && !meta.ce_backfilled) provTags.push("同题反馈覆写");
+    if (meta.module_renamed) provTags.push(`模块改名:${meta.module_renamed}`);
+    if (meta.suspect_hardcode) provTags.push("疑似硬编码打表");
+    if (!provTags.length) provTags.push("原反馈原样保留");
+
+    const s2CommentHtml = rec.fail_comment
+      ? renderAnnotatedPlainText(rec.fail_comment, "fail_comment", rec.id)
+      : '<span class="diag-empty">（空反馈）</span>';
+
+    const showCompareS1 = Boolean(meta.feedback_overwritten || (rec.orig_s1_comment && rec.orig_s1_comment !== rec.fail_comment));
+    const s1CommentHtml = rec.orig_s1_comment
+      ? renderAnnotatedPlainText(rec.orig_s1_comment, "orig_s1_comment", rec.id)
+      : '<span class="diag-empty">（Stage 1 原始报错为空 / CE 已在 S1 清空）</span>';
+
+    const diagBodyHtml = showCompareS1
+      ? `<div class="diag-grid">
+           <div class="diag-pane">
+             <div class="diag-label">Stage 2 最终入模报错（${escHtml(rec.error_type)} · tc=${escHtml(rec.fail_testcase_id ?? "-")}）</div>
+             <pre class="diag-pre annotatable-block" data-section="fail_comment">${s2CommentHtml}</pre>
+           </div>
+           <div class="diag-pane muted">
+             <div class="diag-label">Stage 1 改写前原报错（${escHtml(rec.orig_s1_error_type || "-")} · tc=${escHtml(rec.orig_s1_tc_id ?? "-")}）</div>
+             <pre class="diag-pre annotatable-block" data-section="orig_s1_comment">${s1CommentHtml}</pre>
+           </div>
+         </div>`
+      : `<div class="diag-grid single">
+           <div class="diag-pane">
+             <div class="diag-label">Stage 2 最终入模报错（${escHtml(rec.error_type)} · tc=${escHtml(rec.fail_testcase_id ?? "-")} · 未改写）</div>
+             <pre class="diag-pre annotatable-block" data-section="fail_comment">${s2CommentHtml}</pre>
+           </div>
+         </div>`;
+
+    const codeBodyHtml = state.codeMode === "diff"
+      ? renderUnifiedDiff(rec.unified_diff, rec.id)
+      : `<div class="sbs-grid">
+           <div class="sbs-pane">
+             <div class="sbs-title">Fail 源码 (${st.fail_loc || 0} 行)</div>
+             ${renderNumberedCode(rec.fail_code, "fail_code", rec.id)}
+           </div>
+           <div class="sbs-pane">
+             <div class="sbs-title">AC 源码 (${st.ac_loc || 0} 行)</div>
+             ${renderNumberedCode(rec.ac_code, "ac_code", rec.id)}
+           </div>
+         </div>`;
+
+    const riskChips = (rec.risk_tags || []).map(t => `<span class="risk-chip">${escHtml(t)}</span>`).join("");
+
+    col.innerHTML = `
+      <div class="record-header">
+        <div class="header-row1">
+          <span class="pair-title">${escHtml(rec.id)}</span>
+          <span class="badge slice-${escHtml(rec.slice)}">${escHtml(rec.slice_label)}</span>
+          <span class="badge neutral">${escHtml(rec.error_type)}</span>
+          <span class="badge neutral">${escHtml(rec.slice_trigger)}</span>
+          ${outlierHtml}
+        </div>
+        <div class="meta-line">
+          <span>题目：<code>pid=${rec.problem_id}</code> ${escHtml(rec.problem_name)}</span>
+          <span>测试点：<code>tc=${escHtml(rec.fail_testcase_id ?? "-")}</code>（共验 ${meta.verified_tcs || "-"} 点）</span>
+          <span>Stage 2 状态：<code>${escHtml(provTags.join(" / "))}</code></span>
+          <span>提交日期：<code>${escHtml((rec.ac_submitted_at || "").slice(0, 10))}</code></span>
+          ${rec.selection_reason ? `<span>抽样来源：<code>${escHtml(rec.selection_reason)}</code></span>` : ""}
+        </div>
+        ${riskChips ? `<div class="risk-strip"><span>命中风险特征：</span>${riskChips}</div>` : ""}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>SFT 输入评测反馈（划选任意报错文本即可批注）</span>
+          <span style="font-weight:500;color:var(--text-muted);">
+            同人同题=${st.user_pid_count || 1} 对 · 同错多目标=${st.conflict_target_count || 1} 个
+          </span>
+        </div>
+        ${diagBodyHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>Fail → AC 代码差异（语义改 ${st.sem_changed ?? 0} 行 / 原始改 ${st.raw_changed ?? 0} 行 · ${st.merged_hunks ?? 0} hunks · 语义编辑比 ${Math.round((st.sem_edit_ratio || 0) * 100)}% · 噪音比 ${st.noise_ratio ?? 1}× · LOC ${st.fail_loc}→${st.ac_loc}）</span>
+          <div class="diff-toolbar">
+            <button class="seg-btn ${state.codeMode === "diff" ? "active" : ""}" data-mode="diff">Unified Diff (D)</button>
+            <button class="seg-btn ${state.codeMode === "sbs" ? "active" : ""}" data-mode="sbs">并排全文</button>
+          </div>
+        </div>
+        ${codeBodyHtml}
+      </div>
+
+      <details class="ref-details">
+        <summary>规范题面（pid=${rec.problem_id} · Tier ${escHtml(rec.spec_tier || "-")} · confidence=${escHtml(rec.spec_confidence || "-")}）</summary>
+        <div class="md-body">${renderSafeMarkdown(rec.canonical_description)}</div>
+      </details>
+
+      <details class="ref-details">
+        <summary>官方测试台 tb.v（tc_id=${escHtml(rec.tb_tc_id ?? "-")}）</summary>
+        ${rec.tb_snippet ? renderNumberedCode(rec.tb_snippet, "tb_snippet", rec.id) : '<div class="card-body" style="color:var(--text-subtle)">（未找到 tb.v）</div>'}
+      </details>
+    `;
+
+    col.querySelectorAll(".seg-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.codeMode = btn.dataset.mode;
+        renderContentView();
+      });
+    });
+    col.querySelectorAll("details.ref-details").forEach(det => {
+      det.addEventListener("toggle", () => requestAnimationFrame(renderMarginNotes));
+    });
+
+    bindHoverLinking();
+    requestAnimationFrame(renderMarginNotes);
+  }
+
+  // 右侧边注栏渲染与垂直对齐（仅用 getBoundingClientRect 差值，严禁叠加 scrollTop）
+  function renderMarginNotes() {
+    const rec = getCurrentRecord();
+    const layer = document.getElementById("margin-notes-layer");
+    const countEl = document.getElementById("rec-ann-count");
+    if (!rec || !layer) return;
+
+    const recAnns = state.annotations.filter(a => a.record_id === rec.id);
+    const recSugs = state.suggestions.filter(s => s.record_id === rec.id);
+    countEl.textContent = `${recAnns.length} 条${recSugs.length ? ` + ${recSugs.length} 建议` : ""}`;
+
+    if (!recAnns.length && !recSugs.length) {
+      layer.innerHTML = '<div class="empty-margin-hint">尚未记录本条留存样本的观察。<br/>划选左侧代码/报错文本，或在上方输入框自由记录。</div>';
+      layer.style.minHeight = "120px";
+      return;
+    }
+
+    const layerRect = layer.getBoundingClientRect();
+    const items = [];
+
+    for (const a of recAnns) {
+      const hl = document.querySelector(`.ann-highlight[data-hl-id="${CSS.escape(a.id)}"]`);
+      const desiredTop = hl ? Math.max(0, hl.getBoundingClientRect().top - layerRect.top) : 0;
+      items.push({ kind: "ann", data: a, desiredTop });
+    }
+    for (const s of recSugs) {
+      const hl = document.querySelector(`.sug-highlight[data-hl-id="${CSS.escape(s.id)}"]`);
+      const desiredTop = hl ? Math.max(0, hl.getBoundingClientRect().top - layerRect.top) : 0;
+      items.push({ kind: "sug", data: s, desiredTop });
+    }
+
+    items.sort((x, y) => x.desiredTop - y.desiredTop);
+    layer.innerHTML = "";
+
+    let nextMinTop = 0;
+    for (const it of items) {
+      const card = document.createElement("div");
+      card.className = "margin-card" + (it.kind === "sug" ? " suggestion" : "");
+      card.dataset.hlId = it.data.id;
+
+      if (it.kind === "ann") {
+        const a = it.data;
+        const quote = a.text ? `<div class="margin-quote" title="${escHtml(a.text)}">“${escHtml(a.text)}”</div>` : '<div class="margin-quote">整条样本观察</div>';
+        card.innerHTML = `
+          ${quote}
+          <div class="margin-note-text">${escHtml(a.note)}</div>
+          <div class="margin-actions">
+            <button class="mini-btn" data-act="edit">编辑</button>
+            <button class="mini-btn dismiss" data-act="delete">删除</button>
+          </div>
+        `;
+        card.querySelector('[data-act="edit"]').addEventListener("click", () => {
+          const updated = prompt("编辑备注：", a.note);
+          if (updated !== null && updated.trim()) {
+            a.note = updated.trim();
+            persistAnnotations();
+            renderMarginNotes();
+            renderProgressView();
+          }
+        });
+        card.querySelector('[data-act="delete"]').addEventListener("click", () => {
+          state.annotations = state.annotations.filter(x => x.id !== a.id);
+          persistAnnotations();
+          renderContentView();
+          renderProgressView();
+        });
+      } else {
+        const s = it.data;
+        card.innerHTML = `
+          <div class="sug-tag">Agent 建议 · ${escHtml(s.mode || "候选模式")}</div>
+          <div class="margin-quote" title="${escHtml(s.text || "")}">“${escHtml(s.text || "")}”</div>
+          <div class="margin-note-text">${escHtml(s.note || s.reason || "")}</div>
+          <div class="margin-actions">
+            <button class="mini-btn accept" data-act="accept">采纳</button>
+            <button class="mini-btn dismiss" data-act="dismiss">忽略</button>
+          </div>
+        `;
+        card.querySelector('[data-act="accept"]').addEventListener("click", () => acceptSuggestion(s.id));
+        card.querySelector('[data-act="dismiss"]').addEventListener("click", () => dismissSuggestion(s.id));
+      }
+
+      layer.appendChild(card);
+      const top = Math.max(it.desiredTop, nextMinTop);
+      card.style.top = `${Math.round(top)}px`;
+      nextMinTop = top + card.offsetHeight + 10;
+    }
+    layer.style.minHeight = `${Math.max(360, Math.round(nextMinTop + 20))}px`;
+    bindHoverLinking();
+  }
+
+  function bindHoverLinking() {
+    const toggleLink = (id, on) => {
+      document.querySelectorAll(`[data-hl-id="${CSS.escape(id)}"]`).forEach(el => {
+        el.classList.toggle("linked", on);
+      });
+    };
+    document.querySelectorAll("[data-hl-id]").forEach(el => {
+      if (el._linkedBound) return;
+      el._linkedBound = true;
+      const id = el.dataset.hlId;
+      el.addEventListener("mouseenter", () => toggleLink(id, true));
+      el.addEventListener("mouseleave", () => toggleLink(id, false));
+    });
+  }
+
+  function acceptSuggestion(sugId) {
+    const s = state.suggestions.find(x => x.id === sugId);
+    if (!s) return;
+    state.annotations.push({
+      id: uid(),
+      record_id: s.record_id,
+      section: s.section || "unified_diff",
+      text: s.text || "",
+      start: typeof s.start === "number" ? s.start : null,
+      end: typeof s.end === "number" ? s.end : null,
+      note: s.note || `[${s.mode || "模式"}] ${s.reason || ""}`.trim(),
+      created_at: new Date().toISOString(),
+      from_suggestion: true,
+    });
+    state.suggestions = state.suggestions.filter(x => x.id !== sugId);
+    persistAnnotations();
+    persistSuggestions();
+    renderContentView();
+    renderProgressView();
+  }
+
+  function dismissSuggestion(sugId) {
+    state.suggestions = state.suggestions.filter(x => x.id !== sugId);
+    persistSuggestions();
+    renderContentView();
+    renderProgressView();
+  }
+
+  // 划选文本行内标注（聚焦输入框前包裹 .pending-highlight，防选区高亮丢失）
+  function unwrapPendingHighlights() {
+    document.querySelectorAll(".pending-highlight").forEach(span => {
+      const parent = span.parentNode;
+      if (!parent) return;
+      while (span.firstChild) parent.insertBefore(span.firstChild, span);
+      parent.removeChild(span);
+      parent.normalize();
+    });
+  }
+
+  function closePopover() {
+    document.getElementById("popover").classList.remove("show");
+    unwrapPendingHighlights();
+    state.pendingSelection = null;
+  }
+
+  function getOffsetWithinElement(rootEl, targetNode, targetOffset) {
+    const range = document.createRange();
+    range.selectNodeContents(rootEl);
+    range.setEnd(targetNode, targetOffset);
+    return range.toString().length;
+  }
+
+  document.getElementById("article-col").addEventListener("mouseup", () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return;
+    const selectedText = sel.toString();
+    if (!selectedText.trim()) return;
+
+    const range = sel.getRangeAt(0);
+    const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const endEl = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    if (!startEl || !endEl) return;
+
+    const blockStart = startEl.closest(".annotatable-block, .annotatable-line");
+    const blockEnd = endEl.closest(".annotatable-block, .annotatable-line");
+    if (!blockStart || !blockEnd) return;
+
+    const section = blockStart.dataset.section;
+    if (!section || blockEnd.dataset.section !== section) return;
+
+    let startOff = 0, endOff = 0;
+    if (blockStart === blockEnd) {
+      const base = parseInt(blockStart.dataset.lineOffset || "0", 10);
+      startOff = base + getOffsetWithinElement(blockStart, range.startContainer, range.startOffset);
+      endOff = base + getOffsetWithinElement(blockStart, range.endContainer, range.endOffset);
+    } else if (blockStart.classList.contains("annotatable-line")) {
+      const b1 = parseInt(blockStart.dataset.lineOffset || "0", 10);
+      const b2 = parseInt(blockEnd.dataset.lineOffset || "0", 10);
+      startOff = b1 + getOffsetWithinElement(blockStart, range.startContainer, range.startOffset);
+      endOff = b2 + getOffsetWithinElement(blockEnd, range.endContainer, range.endOffset);
+    } else {
+      return;
+    }
+
+    if (endOff <= startOff) return;
+    unwrapPendingHighlights();
+
+    const rect = range.getBoundingClientRect();
+    try {
+      const mark = document.createElement("span");
+      mark.className = "pending-highlight";
+      range.surroundContents(mark);
+    } catch (_) {
+      try {
+        const mark = document.createElement("span");
+        mark.className = "pending-highlight";
+        const r2 = document.createRange();
+        r2.setStart(range.startContainer, range.startOffset);
+        r2.setEnd(range.startContainer, range.startContainer.length ?? range.startContainer.childNodes.length);
+        r2.surroundContents(mark);
+      } catch (__) {}
+    }
+    sel.removeAllRanges();
+
+    const rec = getCurrentRecord();
+    state.pendingSelection = {
+      record_id: rec.id,
+      section,
+      text: selectedText.trim().slice(0, 240),
+      start: startOff,
+      end: endOff,
+    };
+
+    const pop = document.getElementById("popover");
+    document.getElementById("popover-quote").textContent = "“" + state.pendingSelection.text + "”";
+    const inp = document.getElementById("popover-input");
+    inp.value = "";
+    const left = Math.min(window.innerWidth - 340, Math.max(12, rect.left));
+    const top = Math.min(window.innerHeight - 140, rect.bottom + 8);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.classList.add("show");
+    inp.focus();
+  });
+
+  function commitPopoverAnnotation() {
+    const inp = document.getElementById("popover-input");
+    const note = inp.value.trim();
+    if (!note || !state.pendingSelection) { closePopover(); return; }
+    const ps = state.pendingSelection;
+    state.annotations.push({
+      id: uid(),
+      record_id: ps.record_id,
+      section: ps.section,
+      text: ps.text,
+      start: ps.start,
+      end: ps.end,
+      note,
+      created_at: new Date().toISOString(),
+    });
+    closePopover();
+    persistAnnotations();
+    renderContentView();
+    renderProgressView();
+  }
+
+  document.getElementById("popover-save").addEventListener("click", commitPopoverAnnotation);
+  document.getElementById("popover-cancel").addEventListener("click", closePopover);
+  document.getElementById("popover-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); commitPopoverAnnotation(); }
+    if (e.key === "Escape") { e.preventDefault(); closePopover(); }
+  });
+  document.addEventListener("mousedown", (e) => {
+    const pop = document.getElementById("popover");
+    if (pop.classList.contains("show") && !pop.contains(e.target)) {
+      closePopover();
+    }
+  });
+
+  document.getElementById("quick-note-input").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    const note = e.target.value.trim();
+    const rec = getCurrentRecord();
+    if (!note || !rec) return;
+    state.annotations.push({
+      id: uid(),
+      record_id: rec.id,
+      section: "record_note",
+      text: "",
+      start: null,
+      end: null,
+      note,
+      created_at: new Date().toISOString(),
+    });
+    e.target.value = "";
+    persistAnnotations();
+    renderMarginNotes();
+    renderProgressView();
+  });
+
+  // 视图 2：2D 聚类散点图（按簇着色 + 按错误类型定形状 + 切面过滤）
+  function renderMapView() {
+    const svg = document.getElementById("map-svg");
+    const legend = document.getElementById("cluster-legend");
+    const tooltip = document.getElementById("map-tooltip");
+    const allNodes = state.graph.nodes || [];
+    const clusters = state.graph.clusters || [];
+    if (!allNodes.length) { svg.innerHTML = ""; return; }
+
+    const W = 960, H = 540, PAD = 48;
+    const sx = (x) => PAD + ((x + 1) / 2) * (W - 2 * PAD);
+    const sy = (y) => H - PAD - ((y + 1) / 2) * (H - 2 * PAD);
+
+    const annMap = {};
+    for (const a of state.annotations) annMap[a.record_id] = (annMap[a.record_id] || 0) + 1;
+    const sampleSet = new Set(state.samples.map(s => s.id));
+
+    let html = "";
+    for (const c of clusters) {
+      const col = CLUSTER_COLORS[c.id % CLUSTER_COLORS.length];
+      if (c.hull && c.hull.length >= 3) {
+        const pts = c.hull.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y).toFixed(1)}`).join(" ");
+        html += `<polygon points="${pts}" fill="${col}" fill-opacity="0.08" stroke="${col}" stroke-opacity="0.30" stroke-width="1.4" />`;
+      }
+    }
+
+    const filtered = state.mapSliceFilter === "ALL"
+      ? allNodes
+      : allNodes.filter(n => n.slice === state.mapSliceFilter);
+    const ordered = [...filtered].sort((a, b) => (sampleSet.has(a.id) ? 1 : 0) - (sampleSet.has(b.id) ? 1 : 0));
+
+    for (const n of ordered) {
+      const cx = sx(n.x), cy = sy(n.y);
+      const inSample = sampleSet.has(n.id);
+      const annCnt = annMap[n.id] || 0;
+      const baseCol = CLUSTER_COLORS[n.cluster % CLUSTER_COLORS.length];
+      const fill = annCnt > 0 ? "#f97316" : baseCol;
+      const stroke = inSample ? "#0f172a" : "#ffffff";
+      const sw = inSample ? 2 : 0.7;
+      const r = inSample ? 6.8 : 3.9;
+      const op = inSample || annCnt > 0 ? 0.96 : 0.62;
+
+      if (n.error_type === "CE") {
+        html += `<rect class="map-node" data-id="${escHtml(n.id)}" x="${(cx - r).toFixed(1)}" y="${(cy - r).toFixed(1)}" width="${(r * 2).toFixed(1)}" height="${(r * 2).toFixed(1)}" rx="1.4" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" />`;
+      } else if (n.error_type === "TLE") {
+        const pts = `${cx},${cy - r * 1.25} ${cx + r * 1.25},${cy} ${cx},${cy + r * 1.25} ${cx - r * 1.25},${cy}`;
+        html += `<polygon class="map-node" data-id="${escHtml(n.id)}" points="${pts}" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" />`;
+      } else if (n.error_type === "CONSTRAINT") {
+        const pts = `${cx},${cy - r * 1.3} ${cx + r * 1.2},${cy + r} ${cx - r * 1.2},${cy + r}`;
+        html += `<polygon class="map-node" data-id="${escHtml(n.id)}" points="${pts}" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" />`;
+      } else {
+        html += `<circle class="map-node" data-id="${escHtml(n.id)}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${sw}" style="cursor:pointer" />`;
+      }
+    }
+    svg.innerHTML = html;
+
+    const nodeById = Object.fromEntries(allNodes.map(n => [n.id, n]));
+    svg.querySelectorAll(".map-node").forEach(el => {
+      const n = nodeById[el.dataset.id];
+      el.addEventListener("mousemove", (ev) => {
+        const cnt = annMap[n.id] || 0;
+        tooltip.innerHTML = `
+          <div><strong>${escHtml(n.id)}</strong></div>
+          <div>pid=${n.problem_id} · ${escHtml(n.problem_name)}</div>
+          <div>${escHtml(n.slice_label)} · ${escHtml(n.slice_trigger)} · ${escHtml(n.error_type)}</div>
+          <div>语义改 ${n.sem_changed} 行 · 编辑比 ${Math.round((n.sem_edit_ratio || 0) * 100)}%</div>
+          <div>簇 C${n.cluster} · ${sampleSet.has(n.id) ? "当前抽样" : "点击打开查看"} · 已标注 ${cnt} 条</div>
+        `;
+        tooltip.style.left = `${ev.clientX + 14}px`;
+        tooltip.style.top = `${ev.clientY + 14}px`;
+        tooltip.style.display = "block";
+      });
+      el.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+      el.addEventListener("click", async () => {
+        tooltip.style.display = "none";
+        await openRecordById(n.id);
+      });
+    });
+
+    legend.innerHTML = clusters.map(c => {
+      const col = CLUSTER_COLORS[c.id % CLUSTER_COLORS.length];
+      return `<span class="legend-item"><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${col};"></span>${escHtml(c.name)}</span>`;
+    }).join("");
+  }
+
+  document.querySelectorAll(".filter-pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.mapSliceFilter = btn.dataset.slice;
+      document.querySelectorAll(".filter-pill").forEach(b => b.classList.toggle("active", b === btn));
+      renderMapView();
+    });
+  });
+
+  // 视图 3：失败模式 Treemap + Agent 建议队列
+  function renderProgressView() {
+    const grid = document.getElementById("treemap-grid");
+    const summary = document.getElementById("pattern-summary");
+    const entries = Object.entries(state.patterns || {});
+
+    if (!entries.length) {
+      summary.textContent = `已有 ${state.annotations.length} 条标注，Agent 会在你持续标注后自动归类为留存脏模式`;
+      if (!state.annotations.length) {
+        grid.innerHTML = '<div class="card" style="width:100%"><div class="card-body" style="color:var(--text-muted)">尚未发现脏模式。请先在“1. 内容与 Diff”视图中抽检 A–E 五大切面样本并记下自由文本观察。</div></div>';
+      } else {
+        grid.innerHTML = `
+          <div class="treemap-block" style="flex:1;border-top-color:#f59e0b;">
+            <div class="tm-head"><span class="tm-title">待归纳的人工原始备注</span><span class="tm-count">${state.annotations.length} 条</span></div>
+            <div class="tm-desc">自由文本观察（点击任意备注可跳回对应样本）</div>
+            ${state.annotations.map(a => `<div class="tm-note" data-jump="${escHtml(a.record_id)}"><strong>${escHtml(a.record_id)}</strong>: ${escHtml(a.note)}</div>`).join("")}
+          </div>
+        `;
+      }
+    } else {
+      const total = entries.reduce((acc, [, v]) => acc + (v.count || (v.example_ids || []).length || 1), 0);
+      summary.textContent = `已归纳 ${entries.length} 类模式 · 共计 ${total} 条命中`;
+      entries.sort((a, b) => (b[1].count || 0) - (a[1].count || 0));
+      grid.innerHTML = entries.map(([name, info], idx) => {
+        const cnt = info.count || (info.example_ids || []).length || 1;
+        const grow = Math.max(1, cnt);
+        const col = CLUSTER_COLORS[idx % CLUSTER_COLORS.length];
+        const notes = (info.notes || info.example_quotes || []).map((q, i) => {
+          const rid = (info.example_ids && info.example_ids[i]) || (typeof q === "object" ? q.record_id : "");
+          const txt = typeof q === "object" ? (q.note || q.text || "") : String(q);
+          return `<div class="tm-note" data-jump="${escHtml(rid)}">${rid ? `<strong>${escHtml(rid)}</strong>: ` : ""}${escHtml(txt)}</div>`;
+        }).join("");
+        return `
+          <div class="treemap-block" style="flex:${grow} 1 260px;border-top-color:${col};">
+            <div class="tm-head"><span class="tm-title">${escHtml(name)}</span><span class="tm-count" style="color:${col};">${cnt} 条</span></div>
+            <div class="tm-desc">${escHtml(info.description || "")}</div>
+            ${notes}
+          </div>
+        `;
+      }).join("");
+    }
+
+    grid.querySelectorAll("[data-jump]").forEach(el => {
+      el.addEventListener("click", () => {
+        const rid = el.dataset.jump;
+        if (rid) openRecordById(rid);
+      });
+    });
+
+    const sugList = document.getElementById("sug-list");
+    const sugSummary = document.getElementById("sug-summary");
+    sugSummary.textContent = `${state.suggestions.length} 条待复核`;
+    document.getElementById("sug-select-all").checked = false;
+
+    if (!state.suggestions.length) {
+      sugList.innerHTML = '<div class="card-body" style="color:var(--text-muted)">暂无待复核的 Agent 扫描建议。当你标注约 5 条样本后，Agent 将按发现的脏模式全池扫描并推送候选命中。</div>';
+    } else {
+      sugList.innerHTML = state.suggestions.map(s => `
+        <div class="sug-row">
+          <input type="checkbox" class="sug-chk" value="${escHtml(s.id)}" />
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;flex-wrap:wrap;">
+              <span class="sug-tag" style="margin:0;">${escHtml(s.mode || "候选模式")}</span>
+              <code style="font-size:12px;">${escHtml(s.record_id)}</code>
+            </div>
+            <div class="sug-quote-link" data-jump="${escHtml(s.record_id)}">“${escHtml(s.text || s.note || "")}”</div>
+            ${s.reason ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escHtml(s.reason)}</div>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button class="mini-btn accept" data-sug-acc="${escHtml(s.id)}">采纳</button>
+            <button class="mini-btn dismiss" data-sug-dis="${escHtml(s.id)}">忽略</button>
+          </div>
+        </div>
+      `).join("");
+
+      sugList.querySelectorAll("[data-jump]").forEach(el => {
+        el.addEventListener("click", () => openRecordById(el.dataset.jump));
+      });
+      sugList.querySelectorAll("[data-sug-acc]").forEach(b => {
+        b.addEventListener("click", () => acceptSuggestion(b.dataset.sugAcc));
+      });
+      sugList.querySelectorAll("[data-sug-dis]").forEach(b => {
+        b.addEventListener("click", () => dismissSuggestion(b.dataset.sugDis));
+      });
+    }
+  }
+
+  document.getElementById("sug-select-all").addEventListener("change", (e) => {
+    document.querySelectorAll(".sug-chk").forEach(c => { c.checked = e.target.checked; });
+  });
+  document.getElementById("sug-accept-btn").addEventListener("click", () => {
+    const ids = [...document.querySelectorAll(".sug-chk:checked")].map(c => c.value);
+    if (!ids.length) return;
+    ids.forEach(acceptSuggestion);
+    showToast(`已批量采纳 ${ids.length} 条建议`);
+  });
+  document.getElementById("sug-dismiss-btn").addEventListener("click", () => {
+    const ids = [...document.querySelectorAll(".sug-chk:checked")].map(c => c.value);
+    if (!ids.length) return;
+    state.suggestions = state.suggestions.filter(s => !ids.includes(s.id));
+    persistSuggestions();
+    renderContentView();
+    renderProgressView();
+    showToast(`已忽略 ${ids.length} 条建议`);
+  });
+
+  function updateHeaderCounters() {
+    const sel = document.getElementById("sample-select");
+    const annRecords = new Set(state.annotations.map(a => a.record_id));
+    const idx = state.samples.findIndex(s => s.id === state.currentId);
+
+    sel.innerHTML = state.samples.map((s, i) => {
+      const mark = annRecords.has(s.id) ? "● " : "○ ";
+      return `<option value="${escHtml(s.id)}" ${s.id === state.currentId ? "selected" : ""}>${i + 1}. ${mark}[${escHtml(s.slice)}] ${escHtml(s.id)} (${escHtml(s.error_type)}, pid=${s.problem_id})</option>`;
+    }).join("");
+
+    if (idx === -1 && state.currentId && state.extraRecords[state.currentId]) {
+      const r = state.extraRecords[state.currentId];
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      opt.selected = true;
+      opt.textContent = `[图谱] [${r.slice}] ${r.id} (pid=${r.problem_id})`;
+      sel.appendChild(opt);
+    }
+
+    document.getElementById("prev-btn").disabled = idx <= 0;
+    document.getElementById("next-btn").disabled = idx === -1 || idx >= state.samples.length - 1;
+
+    const annotatedInSamples = state.samples.filter(s => annRecords.has(s.id)).length;
+    document.getElementById("progress-pill").textContent = `已标注 ${annotatedInSamples} / ${state.samples.length}（总备注 ${state.annotations.length}）`;
+
+    const badge = document.getElementById("sug-count-badge");
+    if (state.suggestions.length > 0) {
+      badge.textContent = String(state.suggestions.length);
+      badge.style.display = "inline-block";
+    } else {
+      badge.style.display = "none";
+    }
+  }
+
+  function switchView(viewName) {
+    state.activeView = viewName;
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.view === viewName));
+    document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + viewName));
+    if (viewName === "content") requestAnimationFrame(renderMarginNotes);
+    if (viewName === "map") renderMapView();
+    if (viewName === "progress") renderProgressView();
+  }
+
+  async function openRecordById(recId) {
+    if (!state.samples.some(s => s.id === recId) && !state.extraRecords[recId]) {
+      try {
+        state.extraRecords[recId] = await apiGet("/api/record/" + encodeURIComponent(recId));
+      } catch (_) {
+        showToast("加载样本失败：" + recId);
+        return;
+      }
+    }
+    state.currentId = recId;
+    switchView("content");
+    updateHeaderCounters();
+    renderContentView();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  document.querySelectorAll(".tab-btn").forEach(b => {
+    b.addEventListener("click", () => switchView(b.dataset.view));
+  });
+  document.getElementById("sample-select").addEventListener("change", (e) => {
+    openRecordById(e.target.value);
+  });
+  document.getElementById("prev-btn").addEventListener("click", () => {
+    const idx = state.samples.findIndex(s => s.id === state.currentId);
+    if (idx > 0) openRecordById(state.samples[idx - 1].id);
+  });
+  document.getElementById("next-btn").addEventListener("click", () => {
+    const idx = state.samples.findIndex(s => s.id === state.currentId);
+    if (idx >= 0 && idx < state.samples.length - 1) openRecordById(state.samples[idx + 1].id);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") return;
+    if (e.key === "ArrowLeft") document.getElementById("prev-btn").click();
+    else if (e.key === "ArrowRight") document.getElementById("next-btn").click();
+    else if (e.key === "1") switchView("content");
+    else if (e.key === "2") switchView("map");
+    else if (e.key === "3") switchView("progress");
+    else if (e.key.toLowerCase() === "d" && state.activeView === "content") {
+      state.codeMode = state.codeMode === "diff" ? "sbs" : "diff";
+      renderContentView();
+    }
+  });
+
+  async function pollUpdates() {
+    try {
+      const [samples, patterns, suggestions] = await Promise.all([
+        apiGet("/api/samples"),
+        apiGet("/api/patterns"),
+        apiGet("/api/suggestions"),
+      ]);
+      const newSamples = samples.filter(s => !state.knownSampleIds.has(s.id));
+      if (newSamples.length > 0) {
+        state.samples = samples;
+        samples.forEach(s => state.knownSampleIds.add(s.id));
+        updateHeaderCounters();
+        showToast(`Agent 推送了 ${newSamples.length} 条新抽样样本`);
+        if (state.activeView === "map") renderMapView();
+      }
+      const newSugs = suggestions.filter(s => !state.knownSuggestionIds.has(s.id));
+      if (newSugs.length > 0) {
+        state.suggestions = suggestions;
+        suggestions.forEach(s => state.knownSuggestionIds.add(s.id));
+        updateHeaderCounters();
+        showToast(`Agent 推送了 ${newSugs.length} 条新扫描建议`);
+        if (state.activeView === "content") renderContentView();
+        if (state.activeView === "progress") renderProgressView();
+      }
+      if (JSON.stringify(patterns) !== JSON.stringify(state.patterns)) {
+        state.patterns = patterns;
+        if (state.activeView === "progress") renderProgressView();
+      }
+    } catch (_) {}
+  }
+
+  async function boot() {
+    const [samples, annotations, graph, patterns, suggestions, summary] = await Promise.all([
+      apiGet("/api/samples"),
+      apiGet("/api/annotations"),
+      apiGet("/api/graph"),
+      apiGet("/api/patterns"),
+      apiGet("/api/suggestions"),
+      apiGet("/api/summary").catch(() => ({})),
+    ]);
+    state.samples = samples;
+    samples.forEach(s => state.knownSampleIds.add(s.id));
+    state.annotations = annotations;
+    state.graph = graph;
+    state.patterns = patterns;
+    state.suggestions = suggestions;
+    state.summary = summary;
+    suggestions.forEach(s => state.knownSuggestionIds.add(s.id));
+    state.currentId = samples[0]?.id || null;
+
+    const totalNodes = (graph.nodes || []).length;
+    document.getElementById("map-tab-btn").textContent = `2. 聚类分布图 (${totalNodes})`;
+    const allPill = document.querySelector('.filter-pill[data-slice="ALL"]');
+    if (allPill) allPill.textContent = `全部 (${totalNodes})`;
+
+    updateHeaderCounters();
+    renderContentView();
+    window.addEventListener("resize", () => {
+      if (state.activeView === "content") renderMarginNotes();
+    });
+    setInterval(pollUpdates, 4000);
+  }
+
+  boot().catch(err => {
+    document.getElementById("article-col").innerHTML = `<div class="card"><div class="card-body">初始化加载失败：${escHtml(err.message)}</div></div>`;
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# E00：Qwen3-4B-Instruct-2507 零样本基线实验
+# 只运行一次并独立存档，后续所有 SFT 消融实验直接与本基线对比。
+
+base: "../base_qwen3_4b_a100.yaml"
+exp_id: "e00_qwen3_4b_2507_zeroshot"
+description: "Qwen/Qwen3-4B-Instruct-2507 零样本基线（smoke + dev，官方采样 n=5，计算 Pass@1 / Pass@5）"
+mode: "zeroshot"
+
+tracking:
+  wandb_tags:
+    - "qwen3-4b-instruct-2507"
+    - "a100-40gb"
+    - "zeroshot"
+    - "clean-v1"
+
+infer:
+  eval_splits:
+    - "smoke"
+    - "dev"

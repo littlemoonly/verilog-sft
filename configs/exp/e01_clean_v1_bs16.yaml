@@ -1,0 +1,30 @@
+# E01：Clean V1（3,884 条降采样训练集）LoRA SFT 基线实验
+# 固定 A100 40GB 超参数（等效 batch_size = 4 * 4 = 16），训练 3 个 epoch 并自动评测全部 3 个 checkpoint。
+
+base: "../base_qwen3_4b_a100.yaml"
+exp_id: "e01_qwen3_4b_2507_cleanv1_bs16"
+description: "Clean V1 降采样训练集（3,884 条）BF16 LoRA SFT 基线（r=16, alpha=32, bs=16, lr=1e-4, 3 epochs）"
+mode: "sft"
+
+tracking:
+  wandb_tags:
+    - "qwen3-4b-instruct-2507"
+    - "a100-40gb"
+    - "sft"
+    - "clean-v1"
+    - "lora-r16"
+    - "bs16"
+
+train:
+  dataset: "verilog_clean_v1_train"
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 1.0e-4
+  num_train_epochs: 3.0
+  lora_rank: 16
+  lora_alpha: 32
+  seed: 42
+
+infer:
+  eval_splits:
+    - "dev"

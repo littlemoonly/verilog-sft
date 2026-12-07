@@ -1,0 +1,58 @@
+# 操作系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 敏感凭据与本地工具配置（严禁提交）
+.env
+.env.*
+.netrc
+*.pem
+*.key
+.agents/
+
+# Python / Jupyter / 测试缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# 模型权重、缓存、实验输出与日志
+models/
+hf_cache/
+saves/
+outputs/
+runs/
+registry/
+logs/
+wandb/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.zip
+
+# 所有原始数据、清洗后数据集、测试点与下载配置（严禁上传 train/dev/test/smoke/testcases）
+data/verilog/
+data/mars/
+data/cleaned/
+data/synthetic/
+data/download/
+data/**/*.parquet
+data/**/*.arrow
+data/**/*.csv
+data/**/*.jsonl
+data/**/*.json
+data/*.parquet
+data/*.arrow
+data/*.csv
+data/*.jsonl
+data/*.json
+
+# 外部评测工具二进制包
+evaluate/Mars/

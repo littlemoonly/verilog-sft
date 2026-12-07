@@ -1,0 +1,91 @@
+# Pure Verilog SFT 公共基线配置（固定面向 Google Colab A100 40GB）
+# 所有具体消融实验通过 configs/exp/*.yaml 继承本文件，只覆盖需要改动的差异字段。
+
+hardware:
+  # 严格锁定 A100 40GB（BF16 + 显存 >= 35GB），避免误分到 T4/L4 静默降级污染消融对比
+  require_bf16: true
+  min_vram_gb: 35.0
+
+env:
+  # 锁定经过验证的 LLaMA-Factory 提交哈希，避免上游变动导致实验不可复现
+  llamafactory_repo: "https://github.com/hiyouga/LlamaFactory.git"
+  llamafactory_ref: "5f1f6ad537e69216e0604671223cc1eeecbb7ba6"
+
+tracking:
+  # W&B 项目名与基础标签；API Key 通过 Colab Secrets（WANDB_API_KEY）或 ~/.netrc 提供，严禁写入配置
+  wandb_project: "verilog-sft"
+  wandb_tags:
+    - "qwen3-4b-instruct-2507"
+    - "a100-40gb"
+
+train:
+  # 模型与聊天模板（Qwen3-4B-Instruct-2507 原生无思考块，直接匹配 qwen3_nothink）
+  model_name_or_path: "Qwen/Qwen3-4B-Instruct-2507"
+  trust_remote_code: true
+  template: "qwen3_nothink"
+
+  # LoRA SFT 核心配置（所有线性层挂 LoRA）
+  stage: "sft"
+  do_train: true
+  finetuning_type: "lora"
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target: "all"
+
+  # 数据集与序列打包
+  dataset: "verilog_clean_v1_train"
+  eval_dataset: "verilog_clean_v1_dev"
+  cutoff_len: 4096
+  packing: true
+  neat_packing: true
+  overwrite_cache: true
+  preprocessing_num_workers: 4
+
+  # 日志、保存与监控（保留全部 epoch checkpoint，不依赖 eval_loss 自动覆盖最优模型）
+  logging_steps: 10
+  save_strategy: "epoch"
+  save_total_limit: 5
+  plot_loss: true
+  report_to: "wandb"
+
+  # A100 40GB 固定超参数（等效 batch_size = 4 * 4 = 16）
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 1.0e-4
+  num_train_epochs: 3.0
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  bf16: true
+  flash_attn: "sdpa"
+  gradient_checkpointing: true
+  seed: 42
+
+  # 验证监控配置（仅记录 eval_loss 供参考，最终选模以 iverilog 真实 Pass@1/Pass@5 为准）
+  per_device_eval_batch_size: 4
+  eval_strategy: "epoch"
+  load_best_model_at_end: false
+
+infer:
+  # 默认只在 dev 集评测；test 集受保护，必须显式开启 --allow-test-eval 才允许跑
+  eval_splits:
+    - "dev"
+  # max_model_len = cutoff_len(4096) + max_new_tokens(1536)
+  max_model_len: 5632
+  max_new_tokens: 1536
+  # 预留 max_lora_rank=64，后续做 r=32/64 消融无需改动推理引擎配置
+  max_lora_rank: 64
+  gpu_memory_utilization: 0.88
+  # Qwen3-4B-Instruct-2507 官方推荐采样参数，单次采样 n=5 同时计算 Pass@1 与 Pass@5
+  temperature: 0.7
+  top_p: 0.8
+  top_k: 20
+  min_p: 0.0
+  n: 5
+  seed: 42
+  batch_size: 256
+
+eval:
+  pass_ks: [1, 5]
+  workers: 8
