@@ -184,8 +184,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--interval",
         type=int,
-        default=180,
-        help="Seconds to wait between polling rounds (default: 180).",
+        default=30,
+        help="Seconds to wait between polling rounds (default: 30).",
     )
     parser.add_argument(
         "--once",

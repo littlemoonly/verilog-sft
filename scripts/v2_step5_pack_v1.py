@@ -30,13 +30,17 @@ from typing import Any
 from transformers import AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from patch_utils import (  # noqa: E402
-    SYSTEM_PROMPT,
-    build_user_prompt,
+from verilog_sft.patch import (  # noqa: E402
     compute_edit_metrics,
     generate_search_replace_patch,
+    normalize_verilog_whitespace,
+)
+from verilog_sft.prompt import (  # noqa: E402
+    DEFAULT_PROMPT_FILE,
+    load_prompt_template,
+    render_prompt_messages,
 )
 
 DEFAULT_INPUT = REPO_ROOT / "data/cleaned/cache/v2_s4_6_eda_cleaned.jsonl"
@@ -111,9 +115,16 @@ def run_pack(
     audit_path: Path,
     model_name: str,
     max_tokens: int,
+    prompt_file: Path = DEFAULT_PROMPT_FILE,
+    normalize_whitespace: bool = True,
 ) -> dict[str, Any]:
     """执行补丁打包、Token 截断过滤、导出 Clean V1 并完成防泄漏校验。"""
     t0 = time.time()
+    prompt_tpl = load_prompt_template(prompt_file)
+    print(
+        f"[pack] 加载提示词模板: {prompt_tpl.prompt_id} "
+        f"(sha256={prompt_tpl.sha256[:12]}, normalize_ws={normalize_whitespace})"
+    )
     print(f"[pack] 加载分词器 {model_name} ...")
     tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=True)
     desc_map = load_canonical_descriptions(problems_path)
@@ -147,23 +158,31 @@ def run_pack(
                 drop_reasons["missing_canonical_desc"] += 1
                 continue
             desc = desc_map[pid]["canonical_description"]
-
-            patch_text, p_meta = generate_search_replace_patch(
-                rec["fail_code"], rec["ac_code"]
+            fail_code = (
+                normalize_verilog_whitespace(rec["fail_code"])
+                if normalize_whitespace
+                else rec["fail_code"]
             )
+            ac_code = (
+                normalize_verilog_whitespace(rec["ac_code"])
+                if normalize_whitespace
+                else rec["ac_code"]
+            )
+
+            patch_text, p_meta = generate_search_replace_patch(fail_code, ac_code)
             if patch_text is None:
                 drop_reasons[f"patch_{p_meta['status']}"] += 1
                 continue
 
-            user_msg = build_user_prompt(
+            prompt_msgs = render_prompt_messages(
+                prompt_tpl,
                 canonical_desc=desc,
                 error_type=rec["error_type"],
                 fail_comment=rec["fail_comment"],
-                fail_code=rec["fail_code"],
+                fail_code=fail_code,
             )
             messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_msg},
+                *prompt_msgs,
                 {"role": "assistant", "content": patch_text},
             ]
 
@@ -195,7 +214,7 @@ def run_pack(
             else:
                 pids_by_subset[f"{sp}_{subset}"].add(pid)
 
-            edit_m = compute_edit_metrics(rec["fail_code"], rec["ac_code"])
+            edit_m = compute_edit_metrics(fail_code, ac_code)
             packed_train = {
                 "pair_id": rec["pair_id"],
                 "problem_id": pid,
@@ -212,10 +231,15 @@ def run_pack(
                 if rec.get("v2_s4_6_meta", {}).get("in_downsampled_train"):
                     train_ds_rows.append(packed_train)
             else:
-                # 评测集额外保留源码与真值编辑量，供一键跑 iverilog 验证与 REdit 计算
+                # 评测集额外保留原始题面、反馈、源码与真值编辑量，
+                # 支持推理端通过 --prompt-file 动态重渲染提示词而无需重打包数据集
                 packed_eval = dict(packed_train)
-                packed_eval["fail_code"] = rec["fail_code"]
-                packed_eval["ac_code"] = rec["ac_code"]
+                packed_eval["canonical_description"] = desc
+                packed_eval["fail_comment"] = rec["fail_comment"]
+                packed_eval["prompt_id"] = prompt_tpl.prompt_id
+                packed_eval["prompt_sha256"] = prompt_tpl.sha256
+                packed_eval["fail_code"] = fail_code
+                packed_eval["ac_code"] = ac_code
                 packed_eval["gold_edit_metrics"] = edit_m
                 if sp == "dev":
                     dev_rows.append(packed_eval)
@@ -263,6 +287,24 @@ def run_pack(
     }
     (out_dir / "dataset_info.json").write_text(
         json.dumps(dataset_info, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    try:
+        prompt_rel = str(prompt_tpl.source_path.relative_to(REPO_ROOT))
+    except ValueError:
+        prompt_rel = str(prompt_tpl.source_path)
+
+    pack_meta = {
+        "prompt_id": prompt_tpl.prompt_id,
+        "prompt_version": prompt_tpl.version,
+        "prompt_file": prompt_rel,
+        "prompt_sha256": prompt_tpl.sha256,
+        "normalize_whitespace": normalize_whitespace,
+        "model_tokenizer": model_name,
+        "max_tokens": max_tokens,
+    }
+    (out_dir / "pack_meta.json").write_text(
+        json.dumps(pack_meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
     # 防泄漏硬核验
@@ -315,6 +357,10 @@ def run_pack(
     audit = {
         "input_file": str(input_path.relative_to(REPO_ROOT)),
         "output_dir": str(out_dir.relative_to(REPO_ROOT)),
+        "prompt_id": prompt_tpl.prompt_id,
+        "prompt_file": prompt_rel,
+        "prompt_sha256": prompt_tpl.sha256,
+        "normalize_whitespace": normalize_whitespace,
         "model_tokenizer": model_name,
         "max_tokens": max_tokens,
         "enable_thinking": False,
@@ -368,6 +414,17 @@ def main() -> None:
     parser.add_argument("--audit", type=Path, default=DEFAULT_AUDIT)
     parser.add_argument("--model", type=str, default="Qwen/Qwen3-4B")
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--prompt-file",
+        type=Path,
+        default=DEFAULT_PROMPT_FILE,
+        help="独立提示词 YAML 配置文件路径（默认 prompts/verilog_repair_v2.yaml）",
+    )
+    parser.add_argument(
+        "--no-normalize-ws",
+        action="store_true",
+        help="关闭行首 Tab 转空格与行尾空白清理（默认开启）",
+    )
     args = parser.parse_args()
 
     run_pack(
@@ -378,6 +435,8 @@ def main() -> None:
         audit_path=args.audit,
         model_name=args.model,
         max_tokens=args.max_tokens,
+        prompt_file=args.prompt_file,
+        normalize_whitespace=not args.no_normalize_ws,
     )
 
 

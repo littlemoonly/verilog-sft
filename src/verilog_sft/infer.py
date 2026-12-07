@@ -1,33 +1,29 @@
-#!/usr/bin/env python3
-"""基于 vLLM 的单次加载多 Checkpoint 批量推理脚本。
+"""基于 vLLM 的单次加载多 Checkpoint 批量推理引擎模块。
 
 核心特性：
   1. 同一轮推理只加载一次基座模型，通过 vLLM 原生 LoRARequest 连续切换并推理多个
-     epoch checkpoint（以及零样本基座），避免反复重载 4B 权重；
-  2. 默认使用 Qwen/Qwen3-4B-Instruct-2507 官方推荐采样参数（temperature=0.7, top_p=0.8,
-     top_k=20, min_p=0.0, n=5, seed=42），单次输出 5 份候选补丁供 Pass@1 / Pass@5 评测；
+     epoch checkpoint（以及零样本基座），避免反复重载模型权重；
+  2. 支持直接从合并后的实验配置（config_resolved.yaml）读取全部推理与采样参数，
+     无需在调用侧手动拼接十几个命令行参数；
   3. 输出 JSONL 完整保留 pair_id、problem_id、eval_subset、error_type、predictions 列表
-     与 finish_reasons 列表，杜绝按行对齐错位，并支持统计截断率；
-  4. 写入采用临时文件原子替换，且已完整生成的预测文件默认自动跳过（支持断点续跑）。
+     与 finish_reasons 列表，并写入同前缀的 `.meta.json`（含吞吐、耗时、截断率等）；
+  4. 写入采用临时文件原子替换，且已完整生成且提示词版本一致的预测文件自动跳过。
 """
 
 from __future__ import annotations
 
-import argparse
 import json
-import sys
 import time
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
-
-from experiment_utils import (  # noqa: E402
-    SPLIT_FILE_MAP,
-    utc_now_iso,
-    validate_eval_splits,
+from verilog_sft.config import SPLIT_FILE_MAP, validate_eval_splits
+from verilog_sft.prompt import (
+    PromptTemplate,
+    load_prompt_template,
+    render_prompt_messages,
 )
+from verilog_sft.runtime import utc_now_iso
 
 
 def parse_target_spec(spec: str) -> tuple[str, Path | None]:
@@ -47,13 +43,27 @@ def parse_target_spec(spec: str) -> tuple[str, Path | None]:
     return tag, None
 
 
-def _is_output_complete(out_jsonl: Path, expected_rows: int, expected_n: int) -> bool:
-    """检查已有预测文件是否行数完整且每条样本包含预期数量的候选补丁。"""
+def is_output_complete(
+    out_jsonl: Path,
+    expected_rows: int,
+    expected_n: int,
+    expected_prompt_sha: str | None = None,
+) -> bool:
+    """检查已有预测文件是否行数完整、候选数齐备且提示词版本一致。"""
     if not out_jsonl.exists():
         return False
     try:
+        if expected_prompt_sha is not None:
+            meta_path = out_jsonl.with_suffix(".meta.json")
+            if not meta_path.exists():
+                return False
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("prompt_sha256") != expected_prompt_sha:
+                return False
         lines = [
-            line for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()
+            line
+            for line in out_jsonl.read_text(encoding="utf-8").splitlines()
+            if line.strip()
         ]
         if len(lines) != expected_rows:
             return False
@@ -69,19 +79,53 @@ def _is_output_complete(out_jsonl: Path, expected_rows: int, expected_n: int) ->
         return False
 
 
-def _build_prompts(
+def build_prompt_messages_for_row(
+    row: dict[str, Any],
+    idx: int,
+    prompt_template: PromptTemplate | None = None,
+) -> list[dict[str, str]]:
+    """构造单条评测样本的 [system, user] 消息列表；传入模板时支持动态重渲染。"""
+    if prompt_template is not None:
+        if "canonical_description" in row and "fail_code" in row:
+            return render_prompt_messages(
+                prompt_template,
+                canonical_desc=str(row["canonical_description"]),
+                error_type=str(row.get("error_type", "")),
+                fail_comment=str(row.get("fail_comment", "")),
+                fail_code=str(row["fail_code"]),
+            )
+        # 兼容不含原始题面字段的旧版评测集：仅替换 system 提示词
+        messages = row.get("messages", [])
+        if len(messages) < 2 or messages[-1].get("role") != "assistant":
+            raise ValueError(
+                f"第 {idx} 条样本缺少 canonical_description 且 messages 结构异常: pair_id={row.get('pair_id')}"
+            )
+        prompt_msgs = [dict(m) for m in messages[:-1]]
+        if prompt_msgs and prompt_msgs[0].get("role") == "system":
+            prompt_msgs[0]["content"] = prompt_template.system_template
+        else:
+            prompt_msgs.insert(
+                0, {"role": "system", "content": prompt_template.system_template}
+            )
+        return prompt_msgs
+
+    messages = row["messages"]
+    if len(messages) < 2 or messages[-1].get("role") != "assistant":
+        raise ValueError(
+            f"第 {idx} 条样本 messages 结构异常（末尾应为 assistant 真值）: pair_id={row.get('pair_id')}"
+        )
+    return messages[:-1]
+
+
+def build_prompts(
     rows: list[dict[str, Any]],
     tokenizer: Any,
+    prompt_template: PromptTemplate | None = None,
 ) -> list[str]:
     """将每条评测样本的 system + user 消息渲染为与训练模板一致的推理输入文本。"""
     prompts: list[str] = []
     for idx, row in enumerate(rows):
-        messages = row["messages"]
-        if len(messages) < 2 or messages[-1].get("role") != "assistant":
-            raise ValueError(
-                f"第 {idx} 条样本 messages 结构异常（末尾应为 assistant 真值）: pair_id={row.get('pair_id')}"
-            )
-        prompt_msgs = messages[:-1]
+        prompt_msgs = build_prompt_messages_for_row(row, idx, prompt_template)
         text = tokenizer.apply_chat_template(
             prompt_msgs,
             tokenize=False,
@@ -89,6 +133,28 @@ def _build_prompts(
         )
         prompts.append(text)
     return prompts
+
+
+def infer_kwargs_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """从合并后的实验配置字典提取 run_vllm_batch_inference 所需的推理参数字典。"""
+    infer_cfg = cfg["infer"]
+    prompt_ref = cfg.get("prompt", {}).get("prompt_file")
+    return {
+        "model_name_or_path": cfg["train"]["model_name_or_path"],
+        "splits": list(infer_cfg["eval_splits"]),
+        "max_model_len": int(infer_cfg["max_model_len"]),
+        "max_new_tokens": int(infer_cfg["max_new_tokens"]),
+        "max_lora_rank": int(infer_cfg["max_lora_rank"]),
+        "gpu_memory_utilization": float(infer_cfg["gpu_memory_utilization"]),
+        "temperature": float(infer_cfg["temperature"]),
+        "top_p": float(infer_cfg["top_p"]),
+        "top_k": int(infer_cfg["top_k"]),
+        "min_p": float(infer_cfg["min_p"]),
+        "n": int(infer_cfg["n"]),
+        "seed": int(infer_cfg["seed"]),
+        "batch_size": int(infer_cfg["batch_size"]),
+        "prompt_file": Path(prompt_ref) if prompt_ref else None,
+    }
 
 
 def run_vllm_batch_inference(
@@ -111,12 +177,38 @@ def run_vllm_batch_inference(
     seed: int = 42,
     batch_size: int = 256,
     overwrite: bool = False,
+    prompt_file: Path | None = None,
 ) -> list[dict[str, Any]]:
     """一次性加载 vLLM 引擎，按顺序完成全部 targets × splits 的批量推理。"""
     valid_splits = validate_eval_splits(splits, allow_test_eval=allow_test_eval)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 先加载各分片数据并检查是否全部已完成，若全部已存在则无需加载 GPU 模型
+    prompt_tpl: PromptTemplate | None = (
+        load_prompt_template(prompt_file) if prompt_file is not None else None
+    )
+    pack_meta_path = dataset_dir / "pack_meta.json"
+    pack_meta = (
+        json.loads(pack_meta_path.read_text(encoding="utf-8"))
+        if pack_meta_path.exists()
+        else {}
+    )
+    eff_prompt_id = (
+        prompt_tpl.prompt_id if prompt_tpl is not None else pack_meta.get("prompt_id")
+    )
+    eff_prompt_sha = (
+        prompt_tpl.sha256 if prompt_tpl is not None else pack_meta.get("prompt_sha256")
+    )
+    eff_prompt_file = (
+        str(prompt_tpl.source_path)
+        if prompt_tpl is not None
+        else pack_meta.get("prompt_file")
+    )
+    if prompt_tpl is not None:
+        print(
+            f"[infer] 启用外部提示词模板动态渲染: {prompt_tpl.prompt_id} "
+            f"(sha256={prompt_tpl.sha256[:12]})"
+        )
+
     rows_by_split: dict[str, list[dict[str, Any]]] = {}
     pending_jobs: list[tuple[int, str, Path | None, str, Path]] = []
     for sp in valid_splits:
@@ -133,7 +225,12 @@ def run_vllm_batch_inference(
     for t_idx, (tag, adapter_path) in enumerate(targets, 1):
         for sp in valid_splits:
             out_jsonl = output_dir / f"{tag}_{sp}.jsonl"
-            if not overwrite and _is_output_complete(out_jsonl, len(rows_by_split[sp]), n):
+            if not overwrite and is_output_complete(
+                out_jsonl,
+                len(rows_by_split[sp]),
+                n,
+                expected_prompt_sha=prompt_tpl.sha256 if prompt_tpl is not None else None,
+            ):
                 print(
                     f"[infer] 跳过已完成预测: {out_jsonl.name} "
                     f"({len(rows_by_split[sp])} 条 x n={n})"
@@ -145,7 +242,12 @@ def run_vllm_batch_inference(
         print("[infer] 所有目标预测文件均已存在且完整，无需启动 vLLM。")
         return []
 
-    # 延迟导入重型依赖，确保本模块辅助函数可在无 GPU 环境被单测导入
+    if temperature <= 0.0 and n > 1:
+        raise ValueError(
+            "temperature=0（贪心解码）时 n 必须为 1；计算 Pass@k 请使用 temperature > 0。"
+        )
+
+    # 延迟导入重型依赖，确保本模块辅助函数可在无 GPU 环境被自动化测试导入
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
@@ -157,7 +259,9 @@ def run_vllm_batch_inference(
 
     prompts_by_split: dict[str, list[str]] = {}
     for sp, rows in rows_by_split.items():
-        prompts_by_split[sp] = _build_prompts(rows, tokenizer)
+        prompts_by_split[sp] = build_prompts(
+            rows, tokenizer, prompt_template=prompt_tpl
+        )
         if prompts_by_split[sp]:
             tail = prompts_by_split[sp][0][-80:].replace("\n", "\\n")
             print(f"[infer] 分片 {sp} ({len(rows)} 条) 输入末尾预览: ...{tail}")
@@ -183,10 +287,6 @@ def run_vllm_batch_inference(
     llm = LLM(**engine_kwargs)
     load_sec = round(time.time() - t_load0, 2)
     print(f"[infer] vLLM 基座加载完成 ({load_sec}s)，待执行任务数: {len(pending_jobs)}")
-
-    # 贪心模式（temperature==0）下 vLLM 要求 n=1；若用户传 n>1 且 temperature==0 则给出明确提示
-    if temperature <= 0.0 and n > 1:
-        raise ValueError("temperature=0（贪心解码）时 n 必须为 1；计算 Pass@k 请使用 temperature > 0。")
 
     sp_kwargs: dict[str, Any] = {
         "temperature": temperature,
@@ -258,14 +358,22 @@ def run_vllm_batch_inference(
             "checkpoint": tag,
             "adapter_path": str(adapter_path) if adapter_path else None,
             "split": sp,
+            "prompt_id": eff_prompt_id,
+            "prompt_file": eff_prompt_file,
+            "prompt_sha256": eff_prompt_sha,
             "num_items": len(all_records),
             "n_samples": n,
             "total_generations": total_gens,
             "truncation_count": trunc_count,
             "truncation_rate": round(trunc_count / total_gens, 4) if total_gens else 0.0,
             "total_output_tokens": total_out_tokens,
+            "avg_output_tokens": round(total_out_tokens / total_gens, 1)
+            if total_gens
+            else 0.0,
             "elapsed_sec": elapsed,
-            "tokens_per_sec": round(total_out_tokens / elapsed, 1) if elapsed > 0 else 0.0,
+            "tokens_per_sec": round(total_out_tokens / elapsed, 1)
+            if elapsed > 0
+            else 0.0,
             "sampling_params": sp_kwargs,
             "output_file": str(out_jsonl),
         }
@@ -277,7 +385,7 @@ def run_vllm_batch_inference(
 
         print(
             f"[infer] 完成: {out_jsonl.name} ({elapsed}s, {meta['tokens_per_sec']} tok/s, "
-            f"截断={trunc_count}/{total_gens})"
+            f"平均输出={meta['avg_output_tokens']} tok, 截断={trunc_count}/{total_gens})"
         )
         if sp == "smoke" and all_records:
             print("--- Smoke 第 1 条样本候选[0]预览 ---")
@@ -285,59 +393,3 @@ def run_vllm_batch_inference(
             print("------------------------------------")
 
     return completed_meta
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="基于 vLLM 的单次加载多 Checkpoint 批量推理脚本"
-    )
-    parser.add_argument("--model-name-or-path", type=str, required=True)
-    parser.add_argument("--dataset-dir", type=Path, required=True)
-    parser.add_argument("--splits", nargs="+", default=["dev"])
-    parser.add_argument(
-        "--target",
-        action="append",
-        required=True,
-        help="推理目标，可重复传入：'zeroshot' 或 'ckpt_ep1=/path/to/checkpoint'",
-    )
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--allow-test-eval", action="store_true")
-    parser.add_argument("--max-model-len", type=int, default=5632)
-    parser.add_argument("--max-new-tokens", type=int, default=1536)
-    parser.add_argument("--max-lora-rank", type=int, default=64)
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.88)
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-p", type=float, default=0.8)
-    parser.add_argument("--top-k", type=int, default=20)
-    parser.add_argument("--min-p", type=float, default=0.0)
-    parser.add_argument("--n", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--overwrite", action="store_true")
-    args = parser.parse_args()
-
-    targets = [parse_target_spec(spec) for spec in args.target]
-    run_vllm_batch_inference(
-        model_name_or_path=args.model_name_or_path,
-        dataset_dir=args.dataset_dir,
-        splits=args.splits,
-        targets=targets,
-        output_dir=args.output_dir,
-        allow_test_eval=args.allow_test_eval,
-        max_model_len=args.max_model_len,
-        max_new_tokens=args.max_new_tokens,
-        max_lora_rank=args.max_lora_rank,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        temperature=args.temperature,
-        top_p=args.top_p,
-        top_k=args.top_k,
-        min_p=args.min_p,
-        n=args.n,
-        seed=args.seed,
-        batch_size=args.batch_size,
-        overwrite=args.overwrite,
-    )
-
-
-if __name__ == "__main__":
-    main()

@@ -1,14 +1,11 @@
-#!/usr/bin/env python3
-"""SFT 实验管理公共工具模块。
+"""实验运行环境守卫、数据集指纹、子进程流式调度与 Checkpoint 管理模块。
 
-提供配置合并、测试集保护、数据集哈希、checkpoint 发现与元信息提取、
-运行环境快照采集（不含任何敏感凭据）以及全局实验总表读写与终端展示能力。
-本模块不导入 torch/vllm，便于在本地 Mac 或无 GPU 环境下直接跑自动化测试与汇总分析。
+本模块在导入时不依赖 torch/vllm（GPU 校验内部延迟导入 torch），
+便于在本地 Mac 或无 GPU 环境下执行自动化测试、干跑检查与汇总分析。
 """
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import importlib.metadata
 import json
@@ -21,16 +18,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-# 支持的评测分片名称到数据文件名的映射
-SPLIT_FILE_MAP: dict[str, str] = {
-    "smoke": "smoke_test.jsonl",
-    "dev": "dev.jsonl",
-    "test": "test.jsonl",
-}
-
 _CKPT_RE = re.compile(r"^checkpoint-(\d+)$")
+
+# 训练完成后可通过 --prune-optimizer 清理的大型优化器/调度器状态文件名模式
+_OPTIMIZER_STATE_FILES: tuple[str, ...] = (
+    "optimizer.pt",
+    "optimizer.bin",
+    "scheduler.pt",
+    "rng_state.pth",
+    "scaler.pt",
+    "zero_to_fp32.py",
+)
 
 
 @dataclass(frozen=True)
@@ -48,59 +46,85 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """递归合并两个配置字典：字典按键覆盖合并，列表与标量直接由 override 替换。"""
-    merged = copy.deepcopy(base)
-    for k, v in override.items():
-        if isinstance(v, dict) and isinstance(merged.get(k), dict):
-            merged[k] = deep_merge(merged[k], v)
-        else:
-            merged[k] = copy.deepcopy(v)
-    return merged
+def write_json_atomic(path: Path, data: Any) -> None:
+    """通过临时文件原子替换写入 JSON，避免中途断连导致清单文件截断损坏。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp_path.replace(path)
 
 
-def load_experiment_config(exp_yaml_path: Path) -> dict[str, Any]:
-    """加载实验 YAML 并递归合并其 `base` 继承配置。"""
-    exp_path = exp_yaml_path.resolve()
-    raw = yaml.safe_load(exp_path.read_text(encoding="utf-8")) or {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"配置文件内容必须为映射字典: {exp_path}")
+def check_gpu_hardware(hw_cfg: dict[str, Any]) -> dict[str, Any]:
+    """核验当前 GPU 是否满足配置要求的精度与显存（默认严格要求 A100 40GB）。"""
+    import torch
 
-    base_ref = raw.pop("base", None)
-    if base_ref:
-        base_path = (exp_path.parent / str(base_ref)).resolve()
-        if not base_path.exists():
-            raise FileNotFoundError(f"未找到继承的基础配置文件: {base_path}")
-        base_cfg = load_experiment_config(base_path)
-        cfg = deep_merge(base_cfg, raw)
-    else:
-        cfg = raw
+    if not torch.cuda.is_available():
+        raise RuntimeError("未检测到可用 CUDA GPU，请在 Colab 中切换至 A100 GPU 运行时。")
 
-    cfg.setdefault("exp_id", exp_path.stem)
-    cfg.setdefault("mode", "sft")
-    cfg.setdefault("description", "")
-    return cfg
+    props = torch.cuda.get_device_properties(0)
+    cap_major, cap_minor = torch.cuda.get_device_capability(0)
+    vram_gb = round(props.total_memory / 1e9, 2)
+    gpu_info = {
+        "name": props.name,
+        "compute_capability": f"{cap_major}.{cap_minor}",
+        "vram_gb": vram_gb,
+        "device_count": torch.cuda.device_count(),
+    }
+
+    require_bf16 = bool(hw_cfg.get("require_bf16", True))
+    min_vram_gb = float(hw_cfg.get("min_vram_gb", 35.0))
+
+    if require_bf16 and cap_major < 8:
+        raise RuntimeError(
+            f"当前显卡 {props.name}（计算能力 {cap_major}.{cap_minor}）不支持原生 BF16，"
+            "为确保消融实验口径严格一致，已中止运行。请更换为 A100 40GB。"
+        )
+    if vram_gb < min_vram_gb:
+        raise RuntimeError(
+            f"当前显卡 {props.name} 显存仅 {vram_gb} GB，低于本配置要求的 {min_vram_gb} GB（A100 40GB）。"
+            "已中止运行，避免显存不足或降级配置污染对比实验。"
+        )
+    return gpu_info
 
 
-def validate_eval_splits(
-    eval_splits: list[str], allow_test_eval: bool = False
-) -> list[str]:
-    """校验待评测分片列表，并在未显式授权时拦截 `test` 集，防止超参调优阶段泄漏测试集。"""
-    normalized: list[str] = []
-    for sp in eval_splits:
-        s = sp.strip().lower()
-        if s not in SPLIT_FILE_MAP:
-            raise ValueError(
-                f"不支持的评测分片 '{sp}'，仅支持: {sorted(SPLIT_FILE_MAP.keys())}"
-            )
-        if s == "test" and not allow_test_eval:
-            raise PermissionError(
-                "已拦截对 test 集的评测：为防止测试集泄漏，所有消融与选模均应只在 dev 上完成；"
-                "若确定要对最终定稿模型跑测试集，请显式传入 --allow-test-eval。"
-            )
-        if s not in normalized:
-            normalized.append(s)
-    return normalized
+def stream_command(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_path: Path | None = None,
+) -> None:
+    """执行子进程命令并将输出实时打印到终端，同时可选追加写入日志文件。"""
+    print(f"[cmd] {' '.join(cmd)}")
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_f = open(log_path, "a", encoding="utf-8") if log_path is not None else None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if log_f is not None:
+                log_f.write(line)
+                log_f.flush()
+        ret = proc.wait()
+        if ret != 0:
+            raise RuntimeError(f"命令执行失败（exit={ret}）: {' '.join(cmd)}")
+    finally:
+        if log_f is not None:
+            log_f.close()
 
 
 def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -120,6 +144,7 @@ def collect_dataset_hashes(dataset_dir: Path) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     candidates = [
         "dataset_info.json",
+        "pack_meta.json",
         "train.jsonl",
         "train_full.jsonl",
         "dev.jsonl",
@@ -144,7 +169,6 @@ def collect_dataset_hashes(dataset_dir: Path) -> dict[str, dict[str, Any]]:
 def _read_epoch_by_step(checkpoints_dir: Path) -> dict[int, float]:
     """从 trainer_state.json 中读取每个 step 对应的 epoch 编号。"""
     candidates = [checkpoints_dir / "trainer_state.json"]
-    # 若根目录尚无 trainer_state.json，则从最新 checkpoint 目录读取
     ckpt_dirs = sorted(
         (
             (int(m.group(1)), p)
@@ -183,7 +207,7 @@ def discover_checkpoints(checkpoints_dir: Path) -> list[CheckpointTarget]:
     """扫描训练输出目录中的全部 LoRA checkpoint（按 step 升序返回）。
 
     若目录中存在多个 `checkpoint-<step>`（如每个 epoch 存一份），全部返回；
-    若只有根目录保存了最终 `adapter_config.json`，则退回返回单个 `final` 目标。
+    若只有根目录保存了最终 `adapter_config.json`，则退回返回单个 `ckpt_final` 目标。
     """
     if not checkpoints_dir.exists():
         return []
@@ -231,6 +255,81 @@ def find_latest_checkpoint(checkpoints_dir: Path) -> Path | None:
         return None
     found.sort(key=lambda x: x[0])
     return found[-1][1]
+
+
+def is_training_finished(checkpoints_dir: Path, target_epochs: float) -> bool:
+    """判断上次训练是否已经完整跑完目标 epoch，供 --resume 直接跳过训练。"""
+    state_path = checkpoints_dir / "trainer_state.json"
+    if not state_path.exists():
+        return False
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        done_epoch = float(state.get("epoch", 0.0))
+        return done_epoch >= (target_epochs - 1e-3)
+    except Exception:
+        return False
+
+
+def read_trainer_summary(checkpoints_dir: Path) -> dict[str, Any]:
+    """从 trainer_state.json 与 trainer_results 中提取训练汇总信息（用于写入清单与 W&B）。"""
+    summary: dict[str, Any] = {}
+    state_path = checkpoints_dir / "trainer_state.json"
+    if state_path.exists():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            summary["global_step"] = state.get("global_step")
+            summary["epoch"] = state.get("epoch")
+            log_history = state.get("log_history", [])
+            train_losses = [e["loss"] for e in log_history if "loss" in e]
+            eval_losses = [e["eval_loss"] for e in log_history if "eval_loss" in e]
+            if train_losses:
+                summary["final_train_loss"] = round(float(train_losses[-1]), 4)
+            if eval_losses:
+                summary["final_eval_loss"] = round(float(eval_losses[-1]), 4)
+                summary["min_eval_loss"] = round(float(min(eval_losses)), 4)
+        except Exception:
+            pass
+
+    train_res_path = checkpoints_dir / "train_results.json"
+    if train_res_path.exists():
+        try:
+            res = json.loads(train_res_path.read_text(encoding="utf-8"))
+            for k in (
+                "train_runtime",
+                "train_samples_per_second",
+                "train_steps_per_second",
+                "train_loss",
+            ):
+                if k in res:
+                    summary[k] = res[k]
+        except Exception:
+            pass
+    return summary
+
+
+def prune_optimizer_states(checkpoints_dir: Path) -> dict[str, Any]:
+    """清理已完成训练目录内全部 checkpoint-* 中的大型优化器状态文件，仅保留 LoRA 权重与元信息。"""
+    removed_files: list[str] = []
+    freed_bytes = 0
+    if not checkpoints_dir.exists():
+        return {"removed_count": 0, "freed_mb": 0.0, "removed_files": []}
+
+    for ckpt_dir in sorted(checkpoints_dir.iterdir()):
+        if not ckpt_dir.is_dir() or not _CKPT_RE.match(ckpt_dir.name):
+            continue
+        for fname in _OPTIMIZER_STATE_FILES:
+            fp = ckpt_dir / fname
+            if fp.exists() and fp.is_file():
+                size = fp.stat().st_size
+                fp.unlink()
+                freed_bytes += size
+                removed_files.append(f"{ckpt_dir.name}/{fname}")
+
+    return {
+        "removed_count": len(removed_files),
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "removed_files": removed_files,
+    }
 
 
 def _run_git_cmd(repo_dir: Path | None, args: list[str]) -> str | None:
@@ -293,90 +392,3 @@ def collect_environment_info(
         "iverilog_version": iverilog_ver,
         "packages": pkg_versions,
     }
-
-
-def append_registry_row(registry_path: Path, row: dict[str, Any]) -> None:
-    """向全局实验总表（JSONL）追加一条评测记录，并按 (exp_id, checkpoint, split) 去重更新。"""
-    registry_path.parent.mkdir(parents=True, exist_ok=True)
-    existing: list[dict[str, Any]] = []
-    if registry_path.exists():
-        for line in registry_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                existing.append(json.loads(line))
-
-    key = (row.get("exp_id"), row.get("checkpoint"), row.get("split"))
-    replaced = False
-    for i, item in enumerate(existing):
-        if (item.get("exp_id"), item.get("checkpoint"), item.get("split")) == key:
-            existing[i] = row
-            replaced = True
-            break
-    if not replaced:
-        existing.append(row)
-
-    with open(registry_path, "w", encoding="utf-8") as wf:
-        for item in existing:
-            wf.write(json.dumps(item, ensure_ascii=False) + "\n")
-
-
-def format_registry_table(registry_path: Path, split_filter: str | None = None) -> str:
-    """读取全局实验总表，返回便于终端直接查看的对齐对比表格文本。"""
-    if not registry_path.exists():
-        return f"尚无实验总表记录: {registry_path}"
-
-    rows = [
-        json.loads(line)
-        for line in registry_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    if split_filter:
-        rows = [r for r in rows if r.get("split") == split_filter]
-    if not rows:
-        return "无符合条件的实验记录。"
-
-    headers = [
-        "exp_id",
-        "checkpoint",
-        "split",
-        "Apply@1",
-        "Comp@1",
-        "Pass@1",
-        "Pass@5",
-        "Macro@1",
-        "Seen@1",
-        "Unseen@1",
-        "Trunc",
-    ]
-    table_rows: list[list[str]] = []
-    for r in rows:
-        def _pct(val: Any) -> str:
-            if val is None:
-                return "-"
-            return f"{float(val) * 100:.2f}%"
-
-        table_rows.append(
-            [
-                str(r.get("exp_id", "")),
-                str(r.get("checkpoint", "")),
-                str(r.get("split", "")),
-                _pct(r.get("apply_at_1")),
-                _pct(r.get("compile_at_1")),
-                _pct(r.get("pass_at_1_micro")),
-                _pct(r.get("pass_at_5_micro")),
-                _pct(r.get("pass_at_1_macro")),
-                _pct(r.get("seen_pass_at_1")),
-                _pct(r.get("unseen_pass_at_1")),
-                _pct(r.get("truncation_rate")),
-            ]
-        )
-
-    widths = [
-        max(len(headers[c]), max(len(tr[c]) for tr in table_rows))
-        for c in range(len(headers))
-    ]
-    fmt = " | ".join(f"{{:<{w}}}" for w in widths)
-    sep = "-+-".join("-" * w for w in widths)
-    lines = [fmt.format(*headers), sep]
-    for tr in table_rows:
-        lines.append(fmt.format(*tr))
-    return "\n".join(lines)

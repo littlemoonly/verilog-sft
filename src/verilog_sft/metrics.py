@@ -1,40 +1,33 @@
-#!/usr/bin/env python3
-"""Verilog Search/Replace 补丁统一评测脚本。
+"""Verilog Search/Replace 补丁仿真评测与多样本 Pass@k 指标汇总模块。
 
-复用 scripts/exec/verilog_judge.py（与北航 OJ 线上口径完全一致的 iverilog 仿真判题器）
-与 scripts/patch_utils.py（补丁还原与编辑距离计算），支持：
-  1. 单样本预测（JSONL，含 pair_id + prediction/predict，或 LLaMA-Factory 原生输出）；
-  2. 多样本采样预测（JSONL，含 pair_id + predictions 列表，如 n=5），采用无偏估计器
-     计算 Apply@k、Compile@k、Pass@k（micro 与按题 macro）；
-  3. 对同一条样本的多个候选补丁，若还原后的 Verilog 代码完全一致，自动去重只跑一次
-     iverilog 仿真，在结果 100% 等价的前提下显著提速；
-  4. 使用 --gold 模式对数据集真值补丁做端到端自检（应达到 100% Apply 与 100% Pass）；
-  5. 支持通过 --problems-json / --testcases-dir 指定外部评测资产路径，便于在 Colab 直接闭环评测。
+复用 `verilog_sft.judge`（iverilog 仿真判题器）与 `verilog_sft.patch`（补丁还原与编辑距离），
+计算 Apply@k、ExactApply@k、Compile@k、Pass@k（micro 与按题 macro）、
+Seen/Unseen 泛化拆解、按原错因（WA/CE/TLE）拆解、失败原因分布以及最小编辑度统计。
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
-import os
 import statistics
-import sys
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
-
-from exec.verilog_judge import (  # noqa: E402
+from verilog_sft import REPO_ROOT
+from verilog_sft.judge import (
     TestcaseSpec,
     VerilogTestcaseStore,
     judge_all_tcs,
 )
-from patch_utils import apply_search_replace_patch, compute_edit_metrics  # noqa: E402
+from verilog_sft.patch import (
+    apply_search_replace_patch_detailed,
+    compute_edit_metrics,
+)
+from verilog_sft.prompt import PromptTemplate
+from verilog_sft.runtime import CheckpointTarget, utc_now_iso
 
 DEFAULT_PROBLEMS_JSON = REPO_ROOT / "data/verilog/problems.json"
 DEFAULT_TESTCASES_DIR = REPO_ROOT / "data/verilog/testcases"
@@ -73,7 +66,6 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
     strict = bool(task["strict"])
     tcs = _WORKER_SPECS.get(pid, [])
 
-    # 同一 pair_id 内对完全相同的还原代码做去重缓存，避免重复调用 iverilog
     sim_cache: dict[str, tuple[bool, bool, str]] = {}
     edit_cache: dict[str, dict[str, Any]] = {}
     candidates: list[dict[str, Any]] = []
@@ -81,7 +73,7 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
 
     for idx, pred_patch in enumerate(predictions):
         fr = finish_reasons[idx] if idx < len(finish_reasons) else None
-        repaired, apply_err = apply_search_replace_patch(
+        repaired, apply_err, match_level = apply_search_replace_patch_detailed(
             fail_code, pred_patch, strict=strict
         )
         if repaired is None:
@@ -90,6 +82,7 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
                     "sample_idx": idx,
                     "applied": False,
                     "apply_err": apply_err,
+                    "match_level": None,
                     "compiled": False,
                     "passed": False,
                     "judge_result": "APPLY_FAIL",
@@ -117,6 +110,7 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
                 "sample_idx": idx,
                 "applied": True,
                 "apply_err": "ok",
+                "match_level": match_level,
                 "compiled": compiled,
                 "passed": passed,
                 "judge_result": judge_result,
@@ -127,19 +121,24 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
 
     n_samples = len(candidates)
     n_applied = sum(1 for c in candidates if c["applied"])
+    n_exact_applied = sum(1 for c in candidates if c.get("match_level") == "exact")
     n_compiled = sum(1 for c in candidates if c["compiled"])
     n_passed = sum(1 for c in candidates if c["passed"])
     n_truncated = sum(1 for c in candidates if c["finish_reason"] == "length")
 
-    # 保持单样本兼容字段（取第 0 个候选）同时保留完整多样本统计
-    first = candidates[0] if candidates else {
-        "applied": False,
-        "apply_err": "empty",
-        "compiled": False,
-        "passed": False,
-        "judge_result": "APPLY_FAIL",
-        "edit_metrics": None,
-    }
+    first = (
+        candidates[0]
+        if candidates
+        else {
+            "applied": False,
+            "apply_err": "empty",
+            "match_level": None,
+            "compiled": False,
+            "passed": False,
+            "judge_result": "APPLY_FAIL",
+            "edit_metrics": None,
+        }
+    )
 
     return {
         "pair_id": pair_id,
@@ -148,12 +147,14 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
         "error_type": task["error_type"],
         "n_samples": n_samples,
         "n_applied": n_applied,
+        "n_exact_applied": n_exact_applied,
         "n_compiled": n_compiled,
         "n_passed": n_passed,
         "n_truncated": n_truncated,
         "dedup_hits": dedup_hits,
         "applied": first["applied"],
         "apply_err": first["apply_err"],
+        "match_level": first.get("match_level"),
         "compiled": first["compiled"],
         "passed": first["passed"],
         "judge_result": first["judge_result"],
@@ -163,7 +164,7 @@ def _eval_one(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str, Any]:
+def aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str, Any]:
     """汇总一组评测结果的 micro / macro Apply@k、Compile@k、Pass@k 与最小编辑指标。"""
     n_rows = len(rows)
     if n_rows == 0:
@@ -179,6 +180,7 @@ def _aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str
         valid_ks = [1] + valid_ks
 
     apply_at_k: dict[str, float] = {}
+    exact_apply_at_k: dict[str, float] = {}
     compile_at_k: dict[str, float] = {}
     pass_at_k_micro: dict[str, float] = {}
     pass_at_k_macro: dict[str, float] = {}
@@ -188,6 +190,17 @@ def _aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str
         apply_at_k[key] = round(
             statistics.mean(
                 estimate_pass_at_k(r["n_samples"], r["n_applied"], k) for r in rows
+            ),
+            4,
+        )
+        exact_apply_at_k[key] = round(
+            statistics.mean(
+                estimate_pass_at_k(
+                    r["n_samples"],
+                    r.get("n_exact_applied", r["n_applied"]),
+                    k,
+                )
+                for r in rows
             ),
             4,
         )
@@ -213,7 +226,6 @@ def _aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str
             4,
         )
 
-    # 展开所有候选样本，用于统计错误分布、截断率与编辑幅度
     all_cands: list[tuple[dict[str, Any], int]] = []
     for r in rows:
         glc = r["gold_lines_changed"]
@@ -256,16 +268,18 @@ def _aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str
             "over_edit_rate": round(over / len(sub), 4),
         }
 
-    result: dict[str, Any] = {
+    return {
         "count": n_rows,
         "unique_problems": len(by_p),
         "samples_per_item": max_n,
         "total_generations": total_cands,
         "apply_rate": apply_at_k.get("@1", 0.0),
+        "exact_apply_rate": exact_apply_at_k.get("@1", 0.0),
         "compile_rate": compile_at_k.get("@1", 0.0),
         "pass_rate_micro": pass_at_k_micro.get("@1", 0.0),
         "pass_rate_macro": pass_at_k_macro.get("@1", 0.0),
         "apply_at_k": apply_at_k,
+        "exact_apply_at_k": exact_apply_at_k,
         "compile_at_k": compile_at_k,
         "pass_at_k_micro": pass_at_k_micro,
         "pass_at_k_macro": pass_at_k_macro,
@@ -273,10 +287,21 @@ def _aggregate_group(rows: list[dict[str, Any]], pass_ks: list[int]) -> dict[str
         "result_breakdown": dict(
             Counter(c["judge_result"] for c, _ in all_cands).most_common()
         ),
+        "apply_err_breakdown": dict(
+            Counter(
+                c.get("apply_err")
+                for c, _ in all_cands
+                if not c["applied"] and c.get("apply_err")
+            ).most_common()
+        ),
+        "match_level_breakdown": dict(
+            Counter(
+                c.get("match_level") for c, _ in applied_cands if c.get("match_level")
+            ).most_common()
+        ),
         "edit_on_applied": _edit_stats(applied_cands),
         "edit_on_passed": _edit_stats(passed_cands),
     }
-    return result
 
 
 def _load_predictions(
@@ -308,11 +333,9 @@ def _load_predictions(
             preds_by_pid[pid] = plist
             reasons_by_pid[pid] = flist
     else:
-        # 兼容原生 LLaMA-Factory vllm_infer.py 格式：{"prompt": ..., "predict": ..., "label": ...}
         assert len(pred_rows) == len(eval_rows), (
             f"无 pair_id 按行对齐时行数不匹配: preds={len(pred_rows)} vs eval={len(eval_rows)}"
         )
-        # 抽检首尾两行 label 与真值补丁是否一致，防止顺序错位
         for check_idx in (0, len(eval_rows) - 1):
             lbl = (pred_rows[check_idx].get("label") or "").strip()
             gold = eval_rows[check_idx]["messages"][-1]["content"].strip()
@@ -321,13 +344,15 @@ def _load_predictions(
                     f"第 {check_idx} 行 label 与评测集不匹配，请确认预测文件与 eval_file 对应！"
                 )
         for r, p in zip(eval_rows, pred_rows):
-            preds_by_pid[r["pair_id"]] = [str(p.get("predict", p.get("prediction", "")))]
+            preds_by_pid[r["pair_id"]] = [
+                str(p.get("predict", p.get("prediction", "")))
+            ]
             reasons_by_pid[r["pair_id"]] = [None]
 
     return preds_by_pid, reasons_by_pid
 
 
-def run_eval(
+def run_patch_eval(
     eval_file: Path,
     preds_file: Path | None,
     use_gold: bool,
@@ -338,7 +363,7 @@ def run_eval(
     testcases_dir: Path = DEFAULT_TESTCASES_DIR,
     pass_ks: list[int] | None = None,
 ) -> dict[str, Any]:
-    """执行端到端评测并打印摘要。"""
+    """执行端到端补丁还原与 iverilog 仿真评测，返回结构化指标摘要。"""
     t0 = time.time()
     eval_rows = [json.loads(l) for l in open(eval_file, encoding="utf-8") if l.strip()]
     preds_by_pid: dict[str, list[str]] = {}
@@ -403,9 +428,11 @@ def run_eval(
 
     if details_jsonl is not None:
         details_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        with open(details_jsonl, "w", encoding="utf-8") as wf:
+        tmp_details = details_jsonl.with_suffix(".jsonl.tmp")
+        with open(tmp_details, "w", encoding="utf-8") as wf:
             for r in results:
                 wf.write(json.dumps(r, ensure_ascii=False) + "\n")
+        tmp_details.replace(details_jsonl)
 
     total_dedup_hits = sum(r["dedup_hits"] for r in results)
     summary = {
@@ -413,15 +440,15 @@ def run_eval(
         "preds_file": "GOLD" if use_gold else str(preds_file),
         "elapsed_sec": round(time.time() - t0, 2),
         "dedup_sim_saved": total_dedup_hits,
-        "overall": _aggregate_group(results, ks),
+        "overall": aggregate_group(results, ks),
         "by_eval_subset": {
-            sub: _aggregate_group(
+            sub: aggregate_group(
                 [r for r in results if r["eval_subset"] == sub], ks
             )
             for sub in sorted({r["eval_subset"] for r in results})
         },
         "by_error_type": {
-            et: _aggregate_group(
+            et: aggregate_group(
                 [r for r in results if r["error_type"] == et], ks
             )
             for et in sorted({r["error_type"] for r in results})
@@ -430,9 +457,11 @@ def run_eval(
 
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
-        output_json.write_text(
+        tmp_out = output_json.with_suffix(".json.tmp")
+        tmp_out.write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        tmp_out.replace(output_json)
 
     ov = summary["overall"]
     pass_str = " | ".join(
@@ -446,7 +475,7 @@ def run_eval(
     )
     print(
         f"[eval] 完成 ({summary['elapsed_sec']}s, 去重省去 {total_dedup_hits} 次仿真) | "
-        f"Apply@1={ov['apply_rate']*100:.2f}% | "
+        f"Apply@1={ov['apply_rate']*100:.2f}% (Exact={ov['exact_apply_rate']*100:.2f}%) | "
         f"Compile@1={ov['compile_rate']*100:.2f}% | "
         f"{pass_str}{trunc_str}"
     )
@@ -462,55 +491,75 @@ def run_eval(
     return summary
 
 
-def _parse_ks(raw: str | None) -> list[int] | None:
-    """解析逗号分隔的 k 值列表（如 '1,5'）。"""
-    if not raw:
-        return None
-    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+def build_registry_row(
+    *,
+    cfg: dict[str, Any],
+    eval_tag: str,
+    target: CheckpointTarget,
+    split: str,
+    summary: dict[str, Any],
+    eval_dir: Path,
+    wandb_run_id: str,
+    prompt_tpl: PromptTemplate | None = None,
+    infer_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """从单次评测摘要与推理元信息提取结构化指标，组成全局总表的一行记录。"""
+    ov = summary["overall"]
+    by_sub = summary.get("by_eval_subset", {})
+    by_err = summary.get("by_error_type", {})
+    seen = by_sub.get("seen", {})
+    unseen = by_sub.get("unseen", {})
+    train_cfg = cfg.get("train", {})
+    infer_cfg = cfg.get("infer", {})
 
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Verilog 补丁统一评测脚本")
-    parser.add_argument("--eval-file", type=Path, required=True)
-    parser.add_argument("--preds-file", type=Path, default=None)
-    parser.add_argument(
-        "--gold", action="store_true", help="直接评测数据集中真值补丁（用于自检）"
-    )
-    parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--details", type=Path, default=None)
-    parser.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))
-    parser.add_argument(
-        "--problems-json",
-        type=Path,
-        default=DEFAULT_PROBLEMS_JSON,
-        help="题目元数据 problems.json 路径（默认指向本地仓库 data/verilog/problems.json）",
-    )
-    parser.add_argument(
-        "--testcases-dir",
-        type=Path,
-        default=DEFAULT_TESTCASES_DIR,
-        help="官方测试点目录路径（默认指向本地仓库 data/verilog/testcases）",
-    )
-    parser.add_argument(
-        "--pass-ks",
-        type=str,
-        default=None,
-        help="指定要计算的 k 列表，如 '1,5'；留空则自动按采样数计算 @1 与 @n",
-    )
-    args = parser.parse_args()
-
-    run_eval(
-        eval_file=args.eval_file,
-        preds_file=args.preds_file,
-        use_gold=args.gold,
-        output_json=args.output,
-        details_jsonl=args.details,
-        workers=args.workers,
-        problems_json=args.problems_json,
-        testcases_dir=args.testcases_dir,
-        pass_ks=_parse_ks(args.pass_ks),
+    eff_bs = (
+        int(train_cfg.get("per_device_train_batch_size", 0))
+        * int(train_cfg.get("gradient_accumulation_steps", 0))
+        if cfg.get("mode") == "sft"
+        else None
     )
 
-
-if __name__ == "__main__":
-    main()
+    return {
+        "ts": utc_now_iso(),
+        "exp_id": cfg["exp_id"],
+        "eval_tag": eval_tag,
+        "mode": cfg["mode"],
+        "description": cfg.get("description", ""),
+        "model": train_cfg.get("model_name_or_path"),
+        "dataset": train_cfg.get("dataset") if cfg.get("mode") == "sft" else "NONE",
+        "prompt_id": prompt_tpl.prompt_id if prompt_tpl is not None else None,
+        "prompt_sha256": prompt_tpl.sha256 if prompt_tpl is not None else None,
+        "lora_rank": train_cfg.get("lora_rank") if cfg.get("mode") == "sft" else None,
+        "effective_bs": eff_bs,
+        "learning_rate": train_cfg.get("learning_rate")
+        if cfg.get("mode") == "sft"
+        else None,
+        "checkpoint": target.tag,
+        "step": target.step,
+        "epoch": target.epoch,
+        "split": split,
+        "n_samples": infer_cfg.get("n"),
+        "temperature": infer_cfg.get("temperature"),
+        "apply_at_1": ov.get("apply_at_k", {}).get("@1"),
+        "exact_apply_at_1": ov.get("exact_apply_at_k", {}).get("@1"),
+        "compile_at_1": ov.get("compile_at_k", {}).get("@1"),
+        "pass_at_1_micro": ov.get("pass_at_k_micro", {}).get("@1"),
+        "pass_at_5_micro": ov.get("pass_at_k_micro", {}).get("@5"),
+        "pass_at_1_macro": ov.get("pass_at_k_macro", {}).get("@1"),
+        "pass_at_5_macro": ov.get("pass_at_k_macro", {}).get("@5"),
+        "seen_pass_at_1": seen.get("pass_at_k_micro", {}).get("@1"),
+        "seen_pass_at_5": seen.get("pass_at_k_micro", {}).get("@5"),
+        "unseen_pass_at_1": unseen.get("pass_at_k_micro", {}).get("@1"),
+        "unseen_pass_at_5": unseen.get("pass_at_k_micro", {}).get("@5"),
+        "wa_pass_at_1": by_err.get("WA", {}).get("pass_at_k_micro", {}).get("@1"),
+        "ce_pass_at_1": by_err.get("CE", {}).get("pass_at_k_micro", {}).get("@1"),
+        "tle_pass_at_1": by_err.get("TLE", {}).get("pass_at_k_micro", {}).get("@1"),
+        "truncation_rate": ov.get("truncation_rate"),
+        "over_edit_rate_passed": ov.get("edit_on_passed", {}).get("over_edit_rate"),
+        "median_lines_passed": ov.get("edit_on_passed", {}).get("median_lines_changed"),
+        "tokens_per_sec": infer_meta.get("tokens_per_sec") if infer_meta else None,
+        "infer_elapsed_sec": infer_meta.get("elapsed_sec") if infer_meta else None,
+        "eval_elapsed_sec": summary.get("elapsed_sec"),
+        "wandb_run_id": wandb_run_id,
+        "eval_dir": str(eval_dir),
+    }

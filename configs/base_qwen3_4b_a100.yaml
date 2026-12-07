@@ -18,6 +18,10 @@ tracking:
     - "qwen3-4b-instruct-2507"
     - "a100-40gb"
 
+prompt:
+  # 统一引用的独立提示词配置文件（相对仓库根目录）；零样本可直接切换此文件做提示词消融
+  prompt_file: "prompts/verilog_repair_v2.yaml"
+
 train:
   # 模型与聊天模板（Qwen3-4B-Instruct-2507 原生无思考块，直接匹配 qwen3_nothink）
   model_name_or_path: "Qwen/Qwen3-4B-Instruct-2507"
@@ -89,3 +93,5 @@ infer:
 eval:
   pass_ks: [1, 5]
   workers: 8
+  # 每个分片向 W&B 分层抽样上报的案例数（优先覆盖 APPLY_FAIL / CE / WA / TLE / PASS，设为 0 可关闭）
+  wandb_sample_cases: 30
