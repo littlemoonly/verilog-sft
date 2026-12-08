@@ -1,0 +1,15 @@
+# S0：未清洗原始对照组（3,870 条，严格零泄漏边界，跳过全部质量清洗与 LOHO 裁剪）
+base: "../base_qwen3_8b_a100.yaml"
+exp_id: "s0_qwen3_8b_raw_lora"
+description: "S0 未清洗原始对照组（3,870 条）Qwen3-8B BF16 LoRA SFT（r=16, bs=16, lr=1e-4, 3 epochs）"
+mode: "sft"
+
+tracking:
+  wandb_tags:
+    - "qwen3-8b"
+    - "sft"
+    - "s0-raw"
+    - "lora-r16"
+
+train:
+  dataset: "verilog_s0_raw_train"

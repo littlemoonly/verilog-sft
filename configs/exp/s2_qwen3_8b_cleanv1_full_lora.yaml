@@ -1,0 +1,15 @@
+# S2：Clean V1 全量版（6,645 条，未做热门题降采样）LoRA SFT，对比数据规模 vs 题目均衡
+base: "../base_qwen3_8b_a100.yaml"
+exp_id: "s2_qwen3_8b_cleanv1_full_lora"
+description: "S2 Clean V1 全量未降采样（6,645 条）Qwen3-8B BF16 LoRA SFT（r=16, bs=16, lr=1e-4, 3 epochs）"
+mode: "sft"
+
+tracking:
+  wandb_tags:
+    - "qwen3-8b"
+    - "sft"
+    - "s2-cleanv1-full"
+    - "lora-r16"
+
+train:
+  dataset: "verilog_clean_v1_train_full"

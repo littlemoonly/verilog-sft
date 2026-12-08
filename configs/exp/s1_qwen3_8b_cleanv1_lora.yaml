@@ -1,0 +1,15 @@
+# S1：Clean V1 降采样版（3,870 条）LoRA SFT 基线，与 S0 严格等样本量对比清洗收益
+base: "../base_qwen3_8b_a100.yaml"
+exp_id: "s1_qwen3_8b_cleanv1_lora"
+description: "S1 Clean V1 降采样（3,870 条）Qwen3-8B BF16 LoRA SFT（r=16, bs=16, lr=1e-4, 3 epochs）"
+mode: "sft"
+
+tracking:
+  wandb_tags:
+    - "qwen3-8b"
+    - "sft"
+    - "s1-cleanv1"
+    - "lora-r16"
+
+train:
+  dataset: "verilog_clean_v1_train"

@@ -1,0 +1,89 @@
+# Pure Verilog SFT 公共基线配置（主角基座：Qwen/Qwen3-8B，面向 A100 80GB）
+# 所有 Qwen3-8B 消融实验（S0/S1/S2/S3）继承本文件，只覆盖差异字段。
+
+hardware:
+  require_bf16: true
+  min_vram_gb: 35.0
+
+env:
+  llamafactory_repo: "https://github.com/hiyouga/LlamaFactory.git"
+  llamafactory_ref: "5f1f6ad537e69216e0604671223cc1eeecbb7ba6"
+
+tracking:
+  wandb_project: "verilog-sft"
+  wandb_tags:
+    - "qwen3-8b"
+    - "a100-80gb"
+
+prompt:
+  prompt_file: "prompts/verilog_repair_v2.yaml"
+
+train:
+  # 主角模型：Qwen/Qwen3-8B（直接补丁阶段关闭思考模式，与 qwen3_nothink 模板严格一致）
+  model_name_or_path: "Qwen/Qwen3-8B"
+  trust_remote_code: true
+  template: "qwen3_nothink"
+
+  # LoRA SFT 默认配置（全线性层挂 LoRA）
+  stage: "sft"
+  do_train: true
+  finetuning_type: "lora"
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target: "all"
+
+  # 数据集与序列打包
+  dataset: "verilog_clean_v1_train"
+  eval_dataset: "verilog_clean_v1_dev"
+  cutoff_len: 4096
+  packing: true
+  neat_packing: true
+  overwrite_cache: true
+  preprocessing_num_workers: 4
+
+  # 日志、保存与监控（保留全部 3 个 epoch checkpoint，最终按 iverilog Pass@1 选模）
+  logging_steps: 10
+  save_strategy: "epoch"
+  save_total_limit: 4
+  plot_loss: true
+  report_to: "none"
+
+  # 固定等效 batch_size = 4 * 4 = 16
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 1.0e-4
+  num_train_epochs: 3.0
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  bf16: true
+  flash_attn: "sdpa"
+  gradient_checkpointing: true
+  seed: 42
+
+  per_device_eval_batch_size: 4
+  eval_strategy: "epoch"
+  load_best_model_at_end: false
+
+infer:
+  eval_splits:
+    - "dev_fast"
+  # 严格与 qwen3_nothink 训练模板对齐，防止 Qwen3-8B 推理默认开启思考模式
+  enable_thinking: false
+  max_model_len: 5632
+  max_new_tokens: 1536
+  max_lora_rank: 64
+  gpu_memory_utilization: 0.90
+  temperature: 0.7
+  top_p: 0.8
+  top_k: 20
+  min_p: 0.0
+  n: 5
+  seed: 42
+  batch_size: 256
+
+eval:
+  pass_ks: [1, 5]
+  workers: 12
+  wandb_sample_cases: 30

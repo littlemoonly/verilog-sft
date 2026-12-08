@@ -1,0 +1,22 @@
+# S3：Clean V1 降采样版（3,870 条）全参微调对比（使用 8-bit AdamW 稳跑 A100 80GB）
+base: "../base_qwen3_8b_a100.yaml"
+exp_id: "s3_qwen3_8b_cleanv1_fullft"
+description: "S3 Clean V1 降采样（3,870 条）Qwen3-8B BF16 全参微调（adamw_bnb_8bit, bs=16, lr=2e-5, 3 epochs）"
+mode: "sft"
+
+tracking:
+  wandb_tags:
+    - "qwen3-8b"
+    - "sft"
+    - "s3-fullft"
+    - "clean-v1"
+
+train:
+  dataset: "verilog_clean_v1_train"
+  finetuning_type: "full"
+  optim: "adamw_bnb_8bit"
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 2.0e-5
+  num_train_epochs: 3.0
+  save_total_limit: 3
