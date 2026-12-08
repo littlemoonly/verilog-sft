@@ -33,12 +33,11 @@ train:
   lora_dropout: 0.05
   lora_target: "all"
 
-  # 数据集与序列打包
+  # 数据集与序列打包（关闭 neat_packing 避免 4D 掩码导致 SDPA 退化，实测提速 37% 达 55% MFU）
   dataset: "verilog_clean_v1_train"
-  eval_dataset: "verilog_clean_v1_dev"
   cutoff_len: 4096
   packing: true
-  neat_packing: true
+  neat_packing: false
   overwrite_cache: true
   preprocessing_num_workers: 4
 
@@ -62,8 +61,8 @@ train:
   gradient_checkpointing: true
   seed: 42
 
-  per_device_eval_batch_size: 4
-  eval_strategy: "epoch"
+  # 关闭耗时的 eval_loss 计算，统一由 iverilog 真值 Pass@1/Pass@5 评定每个 epoch
+  eval_strategy: "no"
   load_best_model_at_end: false
 
 infer:
