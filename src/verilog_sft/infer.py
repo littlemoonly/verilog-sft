@@ -121,16 +121,24 @@ def build_prompts(
     rows: list[dict[str, Any]],
     tokenizer: Any,
     prompt_template: PromptTemplate | None = None,
+    enable_thinking: bool | None = None,
 ) -> list[str]:
     """将每条评测样本的 system + user 消息渲染为与训练模板一致的推理输入文本。"""
     prompts: list[str] = []
     for idx, row in enumerate(rows):
         prompt_msgs = build_prompt_messages_for_row(row, idx, prompt_template)
-        text = tokenizer.apply_chat_template(
-            prompt_msgs,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        tpl_kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": True,
+        }
+        if enable_thinking is not None:
+            tpl_kwargs["enable_thinking"] = enable_thinking
+        try:
+            text = tokenizer.apply_chat_template(prompt_msgs, **tpl_kwargs)
+        except TypeError:
+            # 兼容不支持 enable_thinking 参数的旧版分词器模板（如 Qwen2.5-Coder）
+            tpl_kwargs.pop("enable_thinking", None)
+            text = tokenizer.apply_chat_template(prompt_msgs, **tpl_kwargs)
         prompts.append(text)
     return prompts
 
@@ -139,6 +147,7 @@ def infer_kwargs_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """从合并后的实验配置字典提取 run_vllm_batch_inference 所需的推理参数字典。"""
     infer_cfg = cfg["infer"]
     prompt_ref = cfg.get("prompt", {}).get("prompt_file")
+    raw_et = infer_cfg.get("enable_thinking")
     return {
         "model_name_or_path": cfg["train"]["model_name_or_path"],
         "splits": list(infer_cfg["eval_splits"]),
@@ -154,6 +163,7 @@ def infer_kwargs_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "seed": int(infer_cfg["seed"]),
         "batch_size": int(infer_cfg["batch_size"]),
         "prompt_file": Path(prompt_ref) if prompt_ref else None,
+        "enable_thinking": bool(raw_et) if raw_et is not None else None,
     }
 
 
@@ -178,6 +188,7 @@ def run_vllm_batch_inference(
     batch_size: int = 256,
     overwrite: bool = False,
     prompt_file: Path | None = None,
+    enable_thinking: bool | None = None,
 ) -> list[dict[str, Any]]:
     """一次性加载 vLLM 引擎，按顺序完成全部 targets × splits 的批量推理。"""
     valid_splits = validate_eval_splits(splits, allow_test_eval=allow_test_eval)
@@ -260,11 +271,16 @@ def run_vllm_batch_inference(
     prompts_by_split: dict[str, list[str]] = {}
     for sp, rows in rows_by_split.items():
         prompts_by_split[sp] = build_prompts(
-            rows, tokenizer, prompt_template=prompt_tpl
+            rows,
+            tokenizer,
+            prompt_template=prompt_tpl,
+            enable_thinking=enable_thinking,
         )
         if prompts_by_split[sp]:
             tail = prompts_by_split[sp][0][-80:].replace("\n", "\\n")
-            print(f"[infer] 分片 {sp} ({len(rows)} 条) 输入末尾预览: ...{tail}")
+            print(
+                f"[infer] 分片 {sp} ({len(rows)} 条, enable_thinking={enable_thinking}) 输入末尾预览: ...{tail}"
+            )
 
     has_lora = any(adapter_path is not None for _, _, adapter_path, _, _ in pending_jobs)
     engine_kwargs: dict[str, Any] = {

@@ -20,6 +20,7 @@ import yaml
 # 支持的评测分片名称到数据文件名的映射
 SPLIT_FILE_MAP: dict[str, str] = {
     "smoke": "smoke_test.jsonl",
+    "dev_fast": "dev_fast.jsonl",
     "dev": "dev.jsonl",
     "test": "test.jsonl",
 }

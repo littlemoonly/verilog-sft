@@ -1,0 +1,36 @@
+# E00e：Qwen3-8B（开启思考模式）零样本基座快筛（dev_fast 250 条，n=5）
+base: "../base_qwen3_4b_a100.yaml"
+exp_id: "e00e_qwen3_8b_thinking_zeroshot"
+description: "Qwen/Qwen3-8B（enable_thinking=true）零样本基座快筛（dev_fast 250 条，max_new_tokens=4096，n=5）"
+mode: "zeroshot"
+
+hardware:
+  require_bf16: true
+  min_vram_gb: 35.0
+
+tracking:
+  wandb_tags:
+    - "qwen3-8b"
+    - "thinking"
+    - "zeroshot"
+    - "dev-fast"
+    - "base-select"
+
+train:
+  model_name_or_path: "Qwen/Qwen3-8B"
+  template: "qwen3"
+
+infer:
+  eval_splits:
+    - "dev_fast"
+  enable_thinking: true
+  max_model_len: 8192
+  max_new_tokens: 4096
+  gpu_memory_utilization: 0.90
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 20
+  min_p: 0.0
+  n: 5
+  seed: 42
+  batch_size: 256

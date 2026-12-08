@@ -291,6 +291,13 @@ def apply_search_replace_patch_detailed(
 
     text = patch_text.replace("\r\n", "\n").strip()
     if not strict:
+        # 兼容思考模型（如 Qwen3-Thinking / Qwen3-8B / DeepSeek 思考模式）：
+        # 若输出含 </think>，仅截取最后一个 </think> 之后的最终回复；
+        # 若仅出现未闭合的 <think>，说明在思考阶段被截断，直接拒判，避免误解析草稿中的示例块。
+        if "</think>" in text:
+            text = text.rsplit("</think>", 1)[1].strip()
+        elif "<think>" in text:
+            return None, "thinking_unclosed", None
         text = _RE_FENCE.sub("", text).strip()
 
     blocks = _RE_BLOCK.findall(text)

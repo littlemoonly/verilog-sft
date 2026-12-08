@@ -81,6 +81,7 @@ def resolve_infer_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "seed": 42,
         "batch_size": 256,
         "prompt_file": None,
+        "enable_thinking": None,
     }
     if args.config is not None:
         cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))

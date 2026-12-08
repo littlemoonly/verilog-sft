@@ -649,3 +649,30 @@ def test_infer_dynamic_prompt_render_and_cache_invalidation(tmp_path: Path) -> N
     assert not infer_mod.is_output_complete(
         pred_file, expected_rows=1, expected_n=5, expected_prompt_sha="different_sha"
     )
+
+
+def test_patch_apply_strips_thinking_blocks() -> None:
+    """验证非严格模式下能正确剥离思考模型的 <think>...</think> 块，并拒判未闭合思考截断。"""
+    src = "module m(input a, output b);\n  assign b = a;\nendmodule\n"
+    # 1. 标准 <think>...</think> 后跟补丁（且思考内故意含误导性标记）
+    pred_full = (
+        "<think>\n我先检查一下：<<<<<<< SEARCH\n假例子\n=======\n假替换\n>>>>>>> REPLACE\n"
+        "真正应该改成 ~a。\n</think>\n"
+        "<<<<<<< SEARCH\n  assign b = a;\n=======\n  assign b = ~a;\n>>>>>>> REPLACE"
+    )
+    rep, err, lvl = patch_mod.apply_search_replace_patch_detailed(src, pred_full, strict=False)
+    assert err == "ok" and lvl == "exact" and rep == "module m(input a, output b);\n  assign b = ~a;\nendmodule\n"
+
+    # 2. Qwen3-Thinking 模板风格：生成内容直接从思考正文开始，仅有闭合 </think>
+    pred_no_open = (
+        "分析完成，修改 assign 语句。\n</think>\n\n"
+        "<<<<<<< SEARCH\n  assign b = a;\n=======\n  assign b = ~a;\n>>>>>>> REPLACE"
+    )
+    rep2, err2, lvl2 = patch_mod.apply_search_replace_patch_detailed(src, pred_no_open, strict=False)
+    assert err2 == "ok" and lvl2 == "exact" and rep2 == rep
+
+    # 3. 未闭合的 <think>（思考阶段被 max_tokens 截断）应直接判为 thinking_unclosed
+    pred_unclosed = "<think>\n思考未完成被截断\n<<<<<<< SEARCH\n  assign b = a;\n=======\n  assign b = ~a;\n>>>>>>> REPLACE"
+    rep3, err3, _ = patch_mod.apply_search_replace_patch_detailed(src, pred_unclosed, strict=False)
+    assert rep3 is None and err3 == "thinking_unclosed"
+
