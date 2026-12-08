@@ -282,27 +282,30 @@ def run_vllm_batch_inference(
                 f"[infer] 分片 {sp} ({len(rows)} 条, enable_thinking={enable_thinking}) 输入末尾预览: ...{tail}"
             )
 
-    has_lora = any(adapter_path is not None for _, _, adapter_path, _, _ in pending_jobs)
-    engine_kwargs: dict[str, Any] = {
-        "model": model_name_or_path,
-        "trust_remote_code": True,
-        "dtype": "bfloat16",
-        "max_model_len": max_model_len,
-        "gpu_memory_utilization": gpu_memory_utilization,
-        "disable_log_stats": True,
-        "enable_lora": has_lora,
-    }
-    if has_lora:
-        engine_kwargs["max_lora_rank"] = max_lora_rank
+    # 按物理加载模型分组：LoRA 与零样本共享同一基座模型仅加载一次；
+    # 全参微调 checkpoint（不含 adapter_config.json）各自作为独立完整模型加载推理。
+    import gc
+    import torch
 
-    t_load0 = time.time()
-    print(
-        f"[infer] 初始化 vLLM 引擎（enable_lora={has_lora}, max_lora_rank={max_lora_rank}, "
-        f"max_model_len={max_model_len}）..."
-    )
-    llm = LLM(**engine_kwargs)
-    load_sec = round(time.time() - t_load0, 2)
-    print(f"[infer] vLLM 基座加载完成 ({load_sec}s)，待执行任务数: {len(pending_jobs)}")
+    def _is_lora_dir(p: Path | None) -> bool:
+        return bool(p is not None and (p / "adapter_config.json").exists())
+
+    grouped_jobs: list[tuple[str, bool, list[tuple[int, str, Path | None, str, Path]]]] = []
+    base_group: list[tuple[int, str, Path | None, str, Path]] = []
+    full_groups: dict[str, list[tuple[int, str, Path | None, str, Path]]] = {}
+
+    for job in pending_jobs:
+        _, _, adapter_path, _, _ = job
+        if adapter_path is None or _is_lora_dir(adapter_path):
+            base_group.append(job)
+        else:
+            full_groups.setdefault(str(adapter_path), []).append(job)
+
+    if base_group:
+        has_lora_in_base = any(_is_lora_dir(j[2]) for j in base_group)
+        grouped_jobs.append((model_name_or_path, has_lora_in_base, base_group))
+    for full_path, fjobs in full_groups.items():
+        grouped_jobs.append((full_path, False, fjobs))
 
     sp_kwargs: dict[str, Any] = {
         "temperature": temperature,
@@ -316,96 +319,125 @@ def run_vllm_batch_inference(
     sampling_params = SamplingParams(**sp_kwargs)
 
     completed_meta: list[dict[str, Any]] = []
-    for t_idx, tag, adapter_path, sp, out_jsonl in pending_jobs:
-        rows = rows_by_split[sp]
-        prompts = prompts_by_split[sp]
-        lora_req = (
-            LoRARequest(lora_name=tag, lora_int_id=t_idx, lora_path=str(adapter_path))
-            if adapter_path is not None
-            else None
-        )
+    for load_model_path, has_lora, group_jobs in grouped_jobs:
+        engine_kwargs: dict[str, Any] = {
+            "model": load_model_path,
+            "trust_remote_code": True,
+            "dtype": "bfloat16",
+            "max_model_len": max_model_len,
+            "gpu_memory_utilization": gpu_memory_utilization,
+            "disable_log_stats": True,
+            "enable_lora": has_lora,
+        }
+        if has_lora:
+            engine_kwargs["max_lora_rank"] = max_lora_rank
 
+        t_load0 = time.time()
         print(
-            f"[infer] 开始推理: target={tag} | split={sp} ({len(rows)} 条 x n={n}) | "
-            f"adapter={adapter_path or 'BASE'}"
+            f"[infer] 初始化 vLLM 引擎（model={load_model_path}, enable_lora={has_lora}, "
+            f"max_lora_rank={max_lora_rank}, max_model_len={max_model_len}）..."
         )
-        t0 = time.time()
-        all_records: list[dict[str, Any]] = []
-        trunc_count = 0
-        total_out_tokens = 0
+        llm = LLM(**engine_kwargs)
+        load_sec = round(time.time() - t_load0, 2)
+        print(f"[infer] vLLM 加载完成 ({load_sec}s)，本组待执行任务数: {len(group_jobs)}")
 
-        for start in range(0, len(prompts), batch_size):
-            end = min(start + batch_size, len(prompts))
-            batch_prompts = prompts[start:end]
-            batch_rows = rows[start:end]
-            outputs = llm.generate(
-                batch_prompts,
-                sampling_params,
-                lora_request=lora_req,
-            )
-            for row, out in zip(batch_rows, outputs):
-                preds = [cand.text for cand in out.outputs]
-                reasons = [cand.finish_reason for cand in out.outputs]
-                trunc_count += sum(1 for r in reasons if r == "length")
-                total_out_tokens += sum(len(cand.token_ids) for cand in out.outputs)
-                all_records.append(
-                    {
-                        "pair_id": row["pair_id"],
-                        "problem_id": int(row["problem_id"]),
-                        "eval_subset": row.get("eval_subset", "all"),
-                        "error_type": row.get("error_type", "UNKNOWN"),
-                        "checkpoint": tag,
-                        "predictions": preds,
-                        "finish_reasons": reasons,
-                    }
+        try:
+            for t_idx, tag, adapter_path, sp, out_jsonl in group_jobs:
+                rows = rows_by_split[sp]
+                prompts = prompts_by_split[sp]
+                lora_req = (
+                    LoRARequest(lora_name=tag, lora_int_id=t_idx, lora_path=str(adapter_path))
+                    if (has_lora and _is_lora_dir(adapter_path))
+                    else None
                 )
 
-        elapsed = round(time.time() - t0, 2)
-        tmp_path = out_jsonl.with_suffix(".jsonl.tmp")
-        with open(tmp_path, "w", encoding="utf-8") as wf:
-            for rec in all_records:
-                wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        tmp_path.replace(out_jsonl)
+                print(
+                    f"[infer] 开始推理: target={tag} | split={sp} ({len(rows)} 条 x n={n}) | "
+                    f"source={adapter_path or 'BASE'}"
+                )
+                t0 = time.time()
+                all_records: list[dict[str, Any]] = []
+                trunc_count = 0
+                total_out_tokens = 0
 
-        total_gens = len(all_records) * n
-        meta = {
-            "ts": utc_now_iso(),
-            "model_name_or_path": model_name_or_path,
-            "checkpoint": tag,
-            "adapter_path": str(adapter_path) if adapter_path else None,
-            "split": sp,
-            "prompt_id": eff_prompt_id,
-            "prompt_file": eff_prompt_file,
-            "prompt_sha256": eff_prompt_sha,
-            "num_items": len(all_records),
-            "n_samples": n,
-            "total_generations": total_gens,
-            "truncation_count": trunc_count,
-            "truncation_rate": round(trunc_count / total_gens, 4) if total_gens else 0.0,
-            "total_output_tokens": total_out_tokens,
-            "avg_output_tokens": round(total_out_tokens / total_gens, 1)
-            if total_gens
-            else 0.0,
-            "elapsed_sec": elapsed,
-            "tokens_per_sec": round(total_out_tokens / elapsed, 1)
-            if elapsed > 0
-            else 0.0,
-            "sampling_params": sp_kwargs,
-            "output_file": str(out_jsonl),
-        }
-        meta_path = out_jsonl.with_suffix(".meta.json")
-        meta_path.write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        completed_meta.append(meta)
+                for start in range(0, len(prompts), batch_size):
+                    end = min(start + batch_size, len(prompts))
+                    batch_prompts = prompts[start:end]
+                    batch_rows = rows[start:end]
+                    outputs = llm.generate(
+                        batch_prompts,
+                        sampling_params,
+                        lora_request=lora_req,
+                    )
+                    for row, out in zip(batch_rows, outputs):
+                        preds = [cand.text for cand in out.outputs]
+                        reasons = [cand.finish_reason for cand in out.outputs]
+                        trunc_count += sum(1 for r in reasons if r == "length")
+                        total_out_tokens += sum(len(cand.token_ids) for cand in out.outputs)
+                        all_records.append(
+                            {
+                                "pair_id": row["pair_id"],
+                                "problem_id": int(row["problem_id"]),
+                                "eval_subset": row.get("eval_subset", "all"),
+                                "error_type": row.get("error_type", "UNKNOWN"),
+                                "checkpoint": tag,
+                                "predictions": preds,
+                                "finish_reasons": reasons,
+                            }
+                        )
 
-        print(
-            f"[infer] 完成: {out_jsonl.name} ({elapsed}s, {meta['tokens_per_sec']} tok/s, "
-            f"平均输出={meta['avg_output_tokens']} tok, 截断={trunc_count}/{total_gens})"
-        )
-        if sp == "smoke" and all_records:
-            print("--- Smoke 第 1 条样本候选[0]预览 ---")
-            print(all_records[0]["predictions"][0][:400])
-            print("------------------------------------")
+                elapsed = round(time.time() - t0, 2)
+                tmp_path = out_jsonl.with_suffix(".jsonl.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as wf:
+                    for rec in all_records:
+                        wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                tmp_path.replace(out_jsonl)
+
+                total_gens = len(all_records) * n
+                meta = {
+                    "ts": utc_now_iso(),
+                    "model_name_or_path": load_model_path,
+                    "checkpoint": tag,
+                    "adapter_path": str(adapter_path) if adapter_path else None,
+                    "split": sp,
+                    "prompt_id": eff_prompt_id,
+                    "prompt_file": eff_prompt_file,
+                    "prompt_sha256": eff_prompt_sha,
+                    "enable_thinking": enable_thinking,
+                    "num_items": len(all_records),
+                    "n_samples": n,
+                    "total_generations": total_gens,
+                    "truncation_count": trunc_count,
+                    "truncation_rate": round(trunc_count / total_gens, 4) if total_gens else 0.0,
+                    "total_output_tokens": total_out_tokens,
+                    "avg_output_tokens": round(total_out_tokens / total_gens, 1)
+                    if total_gens
+                    else 0.0,
+                    "elapsed_sec": elapsed,
+                    "tokens_per_sec": round(total_out_tokens / elapsed, 1)
+                    if elapsed > 0
+                    else 0.0,
+                    "sampling_params": sp_kwargs,
+                    "output_file": str(out_jsonl),
+                }
+                meta_path = out_jsonl.with_suffix(".meta.json")
+                meta_path.write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                completed_meta.append(meta)
+
+                print(
+                    f"[infer] 完成: {out_jsonl.name} ({elapsed}s, {meta['tokens_per_sec']} tok/s, "
+                    f"平均输出={meta['avg_output_tokens']} tok, 截断={trunc_count}/{total_gens})"
+                )
+                if sp == "smoke" and all_records:
+                    print("--- Smoke 第 1 条样本候选[0]预览 ---")
+                    print(all_records[0]["predictions"][0][:400])
+                    print("------------------------------------")
+        finally:
+            del llm
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     return completed_meta

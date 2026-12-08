@@ -529,7 +529,11 @@ def build_registry_row(
         "dataset": train_cfg.get("dataset") if cfg.get("mode") == "sft" else "NONE",
         "prompt_id": prompt_tpl.prompt_id if prompt_tpl is not None else None,
         "prompt_sha256": prompt_tpl.sha256 if prompt_tpl is not None else None,
-        "lora_rank": train_cfg.get("lora_rank") if cfg.get("mode") == "sft" else None,
+        "lora_rank": (
+            train_cfg.get("lora_rank")
+            if cfg.get("mode") == "sft" and train_cfg.get("finetuning_type", "lora") == "lora"
+            else ("full" if cfg.get("mode") == "sft" and train_cfg.get("finetuning_type") == "full" else None)
+        ),
         "effective_bs": eff_bs,
         "learning_rate": train_cfg.get("learning_rate")
         if cfg.get("mode") == "sft"

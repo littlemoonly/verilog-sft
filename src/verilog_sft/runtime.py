@@ -203,11 +203,26 @@ def _read_epoch_by_step(checkpoints_dir: Path) -> dict[int, float]:
     return mapping
 
 
+def is_valid_checkpoint_dir(p: Path) -> bool:
+    """判断目录是否为有效的 LoRA 适配器目录或全参微调模型目录。"""
+    if not p.is_dir():
+        return False
+    if (p / "adapter_config.json").exists():
+        return True
+    if (p / "config.json").exists() and (
+        (p / "model.safetensors").exists()
+        or (p / "model.safetensors.index.json").exists()
+        or (p / "pytorch_model.bin").exists()
+    ):
+        return True
+    return False
+
+
 def discover_checkpoints(checkpoints_dir: Path) -> list[CheckpointTarget]:
-    """扫描训练输出目录中的全部 LoRA checkpoint（按 step 升序返回）。
+    """扫描训练输出目录中的全部 LoRA 或全参 checkpoint（按 step 升序返回）。
 
     若目录中存在多个 `checkpoint-<step>`（如每个 epoch 存一份），全部返回；
-    若只有根目录保存了最终 `adapter_config.json`，则退回返回单个 `ckpt_final` 目标。
+    若只有根目录保存了最终权重，则退回返回单个 `ckpt_final` 目标。
     """
     if not checkpoints_dir.exists():
         return []
@@ -218,7 +233,7 @@ def discover_checkpoints(checkpoints_dir: Path) -> list[CheckpointTarget]:
         if not p.is_dir():
             continue
         m = _CKPT_RE.match(p.name)
-        if m and (p / "adapter_config.json").exists():
+        if m and is_valid_checkpoint_dir(p):
             found.append((int(m.group(1)), p))
 
     found.sort(key=lambda x: x[0])
@@ -234,7 +249,7 @@ def discover_checkpoints(checkpoints_dir: Path) -> list[CheckpointTarget]:
             CheckpointTarget(tag=tag, adapter_path=p, step=step, epoch=ep)
         )
 
-    if not targets and (checkpoints_dir / "adapter_config.json").exists():
+    if not targets and is_valid_checkpoint_dir(checkpoints_dir):
         targets.append(
             CheckpointTarget(
                 tag="ckpt_final", adapter_path=checkpoints_dir, step=None, epoch=None

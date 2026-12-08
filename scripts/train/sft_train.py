@@ -67,6 +67,9 @@ def build_llamafactory_train_yaml(
     train_cfg["output_dir"] = str(checkpoints_dir)
     train_cfg["run_name"] = f"{cfg['exp_id']}/train"
     train_cfg["overwrite_output_dir"] = True
+    if train_cfg.get("finetuning_type") == "full":
+        for k in ("lora_rank", "lora_alpha", "lora_dropout", "lora_target"):
+            train_cfg.pop(k, None)
     if no_wandb:
         train_cfg["report_to"] = "none"
     if resume_ckpt is not None:
